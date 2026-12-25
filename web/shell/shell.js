@@ -11,7 +11,7 @@ import { ensureOnboarding } from './onboarding.js';   // first-boot AI setup + i
 import I18N from './nucleo-i18n.js';                  // centralized OS-wide internationalization
 import { makeFetchJSON, makeLoadState } from './boot-fetch.js';   // resilient boot fetch + typed user-state load (shell-boot-fetch.test)
 import { rankApps, rankActions, looksLikeNL, clipAnswer } from './search-rank.js';   // pure search ranking (host-tested)
-import { createBroker, sanitizeApp, brokerEvent, themeInfo, launchable } from './appbroker.js';
+import { createBroker, sanitizeApp, brokerEvent, themeInfo, launchable, registryTrust } from './appbroker.js';
 import { createFileDialog, OPEN_MAX_BYTES } from './filedialog.js';
 import fs from './nucleo-fs.js';                     // the one way to the device's disk (docs/files.md)
 import { createOpenWith } from './open-with.js';     // which app opens a file, and the "Open with" sheet
@@ -698,13 +698,67 @@ function osKeydown(e) {
 // Clipboard history (Ctrl+Shift+V) — visualises the bounded, persisted history (Win+V style).
 function toggleClipHistory() {
   if (!document.getElementById('ctxmenu').classList.contains('hidden')) { hideCtx(); return; }
-  if (!clip.items.length) { showCtx(window.innerWidth / 2, window.innerHeight / 2, [{ label: t('clipboard_empty'), disabled: true }]); return; }
+  clipMenu((it) => { clipboardWrite(it.kind, it.data); sendToActive('paste', { clip: clipboardLatest() }); });
+}
+// The history as a menu; onPick(entry) for the one clicked. false when there is nothing to show.
+function clipMenu(onPick) {
+  if (!clip.items.length) { showCtx(window.innerWidth / 2, window.innerHeight / 2, [{ label: t('clipboard_empty'), disabled: true }]); return false; }
   const preview = (it) => it.kind === 'files' ? `${it.data.op || 'copy'}: ${(it.data.paths || []).length} item(s)`
     : it.kind === 'image' ? `${it.data.w || '?'}×${it.data.h || '?'}` : String(it.data).slice(0, 40);
   showCtx(window.innerWidth / 2 - 90, 80, clip.items.map((it) => ({
     label: preview(it), glyph: it.kind === 'files' ? '🗂️' : it.kind === 'image' ? '🖼️' : '📋',
-    fn: () => { clipboardWrite(it.kind, it.data); sendToActive('paste', { clip: clipboardLatest() }); },
+    fn: () => onPick(it),
   })));
+  return true;
+}
+// The history as a chooser for an app (broker clipboard.pick, nucleo-shell os.pickClip): the entry the user clicks,
+// or null when the menu closes without a choice. Nothing of the clipboard leaves the shell until that click.
+function pickClipItem() {
+  return new Promise((resolve) => {
+    let done = false, mo = null;
+    const finish = (v) => { if (done) return; done = true; if (mo) mo.disconnect(); resolve(v); };
+    if (!clipMenu((it) => finish(it))) { finish(null); return; }
+    const root = document.getElementById('ctxmenu');
+    // a click on an entry hides the menu first, then runs it: wait a turn before calling it a dismissal
+    mo = new MutationObserver(() => { if (root.classList.contains('hidden')) setTimeout(() => finish(null), 0); });
+    mo.observe(root, { attributes: true, attributeFilter: ['class'] });
+  });
+}
+
+// A File Commander drag over the window of a store app that takes those files (broker file.dropTarget). A frame
+// without an origin cannot read the drag, and must not learn paths, so while the drag is in flight the shell covers
+// that window and, on the drop, hands the files over itself (appbroker offerDrop), each with a handle.
+let dropCovers = [];
+function clearDropCovers() { for (const c of dropCovers) c.remove(); dropCovers = []; }
+function showDropCovers(items) {
+  clearDropCovers();
+  if (!appBroker || !appBroker.dropTypes || !Array.isArray(items)) return;
+  for (const w of WM.list()) {
+    const f = w.el.querySelector('iframe');
+    if (!f || !f.dataset.nb) continue;                 // only frames without an origin: the others read the drag themselves
+    const types = appBroker.dropTypes(w.app.id);
+    if (!types || !items.some((x) => x && !x.isDir && types.includes(fileExt(String(x.name || x.path || ''))))) continue;
+    const r = f.getBoundingClientRect();
+    if (r.width < 40 || r.height < 40) continue;
+    if (document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2) !== f) continue;   // behind another window
+    const c = document.createElement('div');
+    c.className = 'drop-cover';
+    c.style.cssText = `position:fixed;left:${r.left}px;top:${r.top}px;width:${r.width}px;height:${r.height}px;z-index:2147483000;`
+      + 'box-sizing:border-box;border:2px dashed var(--accent,#4ea1ff);border-radius:8px;background:rgba(78,161,255,.10)';
+    const over = (e) => { e.preventDefault(); e.stopPropagation(); try { e.dataTransfer.dropEffect = 'copy'; } catch {} };
+    c.addEventListener('dragenter', over);
+    c.addEventListener('dragover', over);
+    c.addEventListener('drop', (e) => {
+      e.preventDefault(); e.stopPropagation();
+      const live = fcDrag; fcDrag = null; clearDropCovers();
+      if (!live) return;
+      WM.open(w.app);                                  // an open window: brought to the front, never reloaded
+      appBroker.offerDrop(w.app, live.items, (msg) => { try { f.contentWindow.postMessage(msg, '*'); } catch {} });
+    });
+    document.body.appendChild(c);
+    dropCovers.push(c);
+  }
+  if (dropCovers.length) setTimeout(() => { if (!fcDrag) clearDropCovers(); }, 31000);
 }
 
 // ── Crash surface ─────────────────────────────────────────────────────────────────────────────
@@ -1153,7 +1207,11 @@ async function loadAppPermissions() {
   const decided = (a) => a.trust === 'trusted' || a.trust === 'sandbox';
   // Apps the shipped list must decide: the registry is silent about them, or unreadable and they are undecided.
   const askCatalog = (a) => !byIdReg.has(a.id) && a.created_by !== 'agent' && (installed || !decided(a));
-  const builtin = state.apps.some(askCatalog) ? await loadBuiltinIds() : null;
+  // A registry entry that names no author is a system app only if the OS shipped it: a device's own store wrote
+  // its web apps there without saying so (Cardputer up to 0.8.10), and such an app must never get an origin.
+  const unsigned = (e) => e && !e.created_by;
+  const needBuiltin = state.apps.some((a) => askCatalog(a) || (a.store !== true && unsigned(byIdReg.get(a.id))));
+  const builtin = needBuiltin ? await loadBuiltinIds() : null;
   let n = 0, boxed = 0, waiting = 0;
   for (const a of state.apps) {
     const e = byIdReg.get(a.id);
@@ -1165,7 +1223,7 @@ async function loadAppPermissions() {
     } else if (e) {
       a.permissions = Array.isArray(e.permissions) ? e.permissions : [];
       if (e.created_by) a.created_by = e.created_by;
-      a.trust = e.created_by === 'agent' ? 'sandbox' : 'trusted';
+      a.trust = registryTrust(a.id, e, builtin);     // only the OS's own entries are trusted
       n++;
     } else if (a.created_by === 'agent') {
       a.trust = 'sandbox';
@@ -1319,6 +1377,20 @@ function openUpdatesTab() {
     const f = w && w.el.querySelector('iframe');
     if (f) f.contentWindow.postMessage({ t: 'settings.tab', d: 'updates' }, '*');
   } catch {}
+}
+
+// The SD content (this web OS, its apps, the capability table) was updated under this page, by the device itself: the
+// firmware version did not move, but the page still runs the old code. Forget what the old card said and offer to
+// reload; never by itself, the user may have unsaved work in a window.
+let sdCardSeen = '';
+async function sdContentChanged(sdc) {
+  const card = sdc && typeof sdc.card === 'string' && sdc.status === 5 ? sdc.card : '';   // 5 = complete
+  if (!card) { if (!sdCardSeen && sdc && typeof sdc.card === 'string') sdCardSeen = sdc.card || '-'; return; }
+  const before = sdCardSeen;
+  sdCardSeen = card;
+  if (!before || before === card) return;
+  Caps.reset();
+  if (await osModal({ title: t('sd_updated_title'), bodyHTML: '<p>' + escapeHtml(t('sd_updated_body', { v: card })) + '</p>', okText: t('sd_updated_go'), cancelText: t('sd_updated_later') }) === true) location.reload();
 }
 
 async function openWhatsNew() {
@@ -1859,6 +1931,8 @@ function wireMessages() {
     // (/api/fs, the same on every edition) or this computer/phone (file input, download): a sandboxed frame may
     // do none of it itself, and no app has to know which edition it runs on.
     pickOpen: (app, o) => fileSheet().open({ appId: app.id, appName: appName(app), types: o.types, multiple: o.multiple }),
+    // clipboard.pick: the history menu, in the shell; the broker turns the entry into text, image bytes or files.
+    pickClip: () => pickClipItem(),
     pickSave: (app, o) => fileSheet().save({ appId: app.id, appName: appName(app), name: o.name, bytes: o.bytes, mime: o.mime }),
     // file.launch: the file the user opened the app WITH (desktop, File Commander, Recent) — only while the
     // app's frame still shows that file, so an app reopened from Start does not get yesterday's document.
@@ -1908,6 +1982,10 @@ function wireMessages() {
     // shown inside the Browser app has a foreign origin. Without this gate either could read the OS
     // clipboard, launch apps with arbitrary queries (e.g. add an Authenticator account), change the
     // language/wallpaper on the device or put up the blocking install scrim.
+    // One message passes for a sandboxed window too: "I lost one of my files while loading". It can only reload the
+    // window it comes from, once, while it loads (wm.js retryFrame). Without it a Store app went on without a file
+    // when the device reset one of its connections (seen on a real one: PDF Editor, nine files over four sockets).
+    if (d.type === 'app-resource-failed') { WM.retryFrame(e.source); return; }
     if (!trustedSender(e)) return;
     if (d.type === 'set-theme') {
       if (d.theme) currentThemeState.theme = d.theme;
@@ -1958,6 +2036,12 @@ function wireMessages() {
       return;
     }
     if (d.type === 'clipboard-write' && d.kind) { clipboardWrite(d.kind, d.data); return; }
+    // nucleo-shell.js os.pickClip(): the history as a chooser; only the entry the user clicks goes back.
+    if (d.type === 'clipboard-pick' && typeof d.id === 'string') {
+      const src = e.source;
+      pickClipItem().then((item) => { try { src.postMessage({ type: 'clipboard-picked', id: d.id, item }, '*'); } catch {} });
+      return;
+    }
     if (d.type === 'clipboard-read') {
       if (e.source) try { e.source.postMessage({ type: 'clipboard-data', item: clipboardLatest() }, '*'); } catch {}
       return;
@@ -1985,11 +2069,8 @@ function wireMessages() {
       return;
     }
 
-    // An app window lost one of its own scripts/stylesheets while loading (the device reset the connection):
-    // the window manager reloads it once. Trusted senders only — a sandboxed app never gets here.
-    if (d.type === 'app-resource-failed') { WM.retryFrame(e.source); return; }
     // The Store (or the agent) installed, updated or removed an app: the same refresh the device's own
-    // apps.changed event triggers. Trusted senders only, like the line above.
+    // apps.changed event triggers. Trusted senders only.
     if (d.type === 'apps-changed') {
       refreshApps();
       try { navigator.serviceWorker?.controller?.postMessage({ type: 'flush-app-cache' }); } catch {}
@@ -2012,8 +2093,8 @@ function wireMessages() {
     // File Commander announces a drag in flight so the desktop can be a drop target for it. The
     // timestamp lets the desktop ignore a STALE session if fc-drag-end is ever lost (e.g. the File
     // Commander window closes mid-drag), so a later real file-from-PC drop is never misread.
-    if (d.type === 'fc-drag-start') { fcDrag = Array.isArray(d.items) ? { items: d.items, ts: Date.now() } : null; return; }
-    if (d.type === 'fc-drag-end') { fcDrag = null; return; }
+    if (d.type === 'fc-drag-start') { fcDrag = Array.isArray(d.items) ? { items: d.items, ts: Date.now() } : null; if (fcDrag) showDropCovers(fcDrag.items); return; }
+    if (d.type === 'fc-drag-end') { fcDrag = null; clearDropCovers(); return; }
 
     // nucleo-shell.js os.handlers(path): the apps that open a file, default first (for an app's own "Open with")
     if (d.type === 'os-handlers' && typeof d.id === 'string' && typeof d.path === 'string') {
@@ -4622,6 +4703,7 @@ async function doRefreshStatus() {
     renderBattery(s.battery);                // hidden when the edition reports no battery reading
     // The device was updated under this tab (an OTA): what it can do may have changed, ask again.
     if (s.version) Caps.info().then((c) => { if (c.version && c.version !== s.version) Caps.reset(); }).catch(() => {});
+    sdContentChanged(s.sdc);
     // Push browser clock to device once if it hasn't synced with NTP yet. Runs from the post-pairing
     // status loop, so the same-origin pairing cookie rides along automatically (the route is paired-only);
     // costs zero device heap — just sets the RTC. Harmless if it 401s on a degraded/unpaired session.

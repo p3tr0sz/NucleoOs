@@ -1106,13 +1106,24 @@ static int http_post_json(const char *url, const char *auth, const char *body, c
 #define ANTHROPIC_MODEL_DEFAULT   "claude-sonnet-5-5"
 
 typedef struct {
-    char provider[16];   // "anthropic" | "openai" (openai = any OpenAI-compatible incl. Groq)
+    char provider[16];   // "anthropic" | "google" | "xai" | "custom" | "openai" (any other OpenAI-compatible incl. Groq)
     char base[160];      // no trailing slash
     char model[64];
     char key[160];
     char version[24];    // anthropic-version (Anthropic only)
     char effort[8];      // "low"|"medium"|"high"|"xhigh"|"max" (Anthropic output_config.effort; "" = medium)
+    double temperature;  // fixed sampling temperature from teacher.json "temperature" (used only if temp_set)
+    bool   temp_set;     // true when the user pinned a temperature for this provider
 } teacher_cfg_t;
+
+// Set "temperature" on an OpenAI-compatible request. A pinned teacher.json value always wins (some services
+// demand an exact one, e.g. 1). A "custom" service gets NONE unless pinned: many reject any value but their
+// own (reasoning models, SubQ), and omitting the field lets the service apply its default.
+static void req_set_temp(cJSON *req, const teacher_cfg_t *c, double dflt)
+{
+    if (c->temp_set) cJSON_AddNumberToObject(req, "temperature", c->temperature);
+    else if (strcmp(c->provider, "custom")) cJSON_AddNumberToObject(req, "temperature", dflt);
+}
 
 // Read the whole teacher.json into a HEAP buffer sized to the file (caller frees; NULL = none/unusable).
 // A multi-provider file outgrew the old fixed 1.5 KB stack read and was silently cut -> cJSON failed ->
@@ -1165,6 +1176,8 @@ static bool teacher_obj_to_cfg(cJSON *o, teacher_cfg_t *c)
     if (cJSON_IsString(k)  && k->valuestring[0])  snprintf(c->key,      sizeof c->key,      "%s", k->valuestring);
     if (cJSON_IsString(v)  && v->valuestring[0])  snprintf(c->version,  sizeof c->version,  "%s", v->valuestring);
     if (cJSON_IsString(e)  && e->valuestring[0])  snprintf(c->effort,   sizeof c->effort,   "%s", e->valuestring);
+    cJSON *t = cJSON_GetObjectItem(o, "temperature");
+    if (cJSON_IsNumber(t) && t->valuedouble >= 0 && t->valuedouble <= 2) { c->temperature = t->valuedouble; c->temp_set = true; }
     return c->key[0] != 0;
 }
 
@@ -2136,7 +2149,7 @@ static int teacher_one_shot(const teacher_cfg_t *c, const char *sys_prompt,
     } else {
         cJSON *req = cJSON_CreateObject();
         cJSON_AddStringToObject(req, "model", c->model);
-        cJSON_AddNumberToObject(req, "temperature", temp);
+        req_set_temp(req, c, temp);
         cJSON *msgs = cJSON_AddArrayToObject(req, "messages");
         cJSON *m1 = cJSON_CreateObject(); cJSON_AddStringToObject(m1, "role", "system"); cJSON_AddStringToObject(m1, "content", sys_prompt); cJSON_AddItemToArray(msgs, m1);
         cJSON *m2 = cJSON_CreateObject(); cJSON_AddStringToObject(m2, "role", "user"); cJSON_AddStringToObject(m2, "content", user_prompt); cJSON_AddItemToArray(msgs, m2);
@@ -3303,7 +3316,9 @@ static bool teacher_cfg(char *base, int bcap, char *model, int mcap, char *key, 
         // have no audio endpoint, so when one of them is the active CHAT provider we must NOT use it here —
         // fall through to a stored keys.groq/keys.openai so transcription keeps working. (This also fixes a
         // latent bug where xAI/Gemini as top-level would 404 the audio path under the old "!= anthropic" test.)
-        bool audio_capable = strcmp(top.provider, "anthropic") && strcmp(top.provider, "google") && strcmp(top.provider, "xai");
+        // "custom" (the user's OpenAI-compatible service) promises chat only: its host may have no Whisper either.
+        bool audio_capable = strcmp(top.provider, "anthropic") && strcmp(top.provider, "google") && strcmp(top.provider, "xai") &&
+                             strcmp(top.provider, "custom");
         if (audio_capable) { c = top; ok = true; }              // top-level IS an OpenAI Whisper endpoint
     }
     if (!ok) {                                                  // Claude active (or no top-level key): use a stored OpenAI key
@@ -3433,6 +3448,11 @@ static void model_label(const mopt_t *m, char *out, int cap)
         if (min) snprintf(out, cap, "%s %d.%d", fam, maj, min); else snprintf(out, cap, "%s %d", fam, maj);
         return;
     }
+    if (!strcmp(m->provider, "custom")) {          // the user's OpenAI-compatible service: the model is the only name it has
+        const char *slash = strrchr(m->model, '/');   // "deepseek/deepseek-chat" -> "deepseek-chat"
+        snprintf(out, cap, "%s", slash && slash[1] ? slash + 1 : (m->model[0] ? m->model : "OpenAI-compat"));
+        return;
+    }
     const char *p = !strcmp(m->provider, "google") ? "Gemini" : !strcmp(m->provider, "xai") ? "Grok"
                   : strstr(m->model, "llama") || strstr(m->model, "groq") || !strcmp(m->keyname, "groq") ? "Groq" : "OpenAI";
     snprintf(out, cap, "%s", p);
@@ -3559,7 +3579,7 @@ static int grok_verify(const char *entity, const char *title, const char *extrac
     } else {
         cJSON *req = cJSON_CreateObject();
         cJSON_AddStringToObject(req, "model", c.model);
-        cJSON_AddNumberToObject(req, "temperature", 0);
+        req_set_temp(req, &c, 0);
         cJSON *rf = cJSON_AddObjectToObject(req, "response_format");
         cJSON_AddStringToObject(rf, "type", "json_object");
         cJSON *msgs = cJSON_AddArrayToObject(req, "messages");
@@ -3684,7 +3704,7 @@ int nucleo_anima_online_teacher(const char *input, bool en, anima_result_t *out)
     } else {
         cJSON *req = cJSON_CreateObject();
         cJSON_AddStringToObject(req, "model", c.model);
-        cJSON_AddNumberToObject(req, "temperature", 0.2);
+        req_set_temp(req, &c, 0.2);
         cJSON *rf = cJSON_AddObjectToObject(req, "response_format"); cJSON_AddStringToObject(rf, "type", "json_object");
         cJSON *msgs = cJSON_AddArrayToObject(req, "messages");
         cJSON *m1 = cJSON_CreateObject(); cJSON_AddStringToObject(m1, "role", "system"); cJSON_AddStringToObject(m1, "content", sys); cJSON_AddItemToArray(msgs, m1);
@@ -3784,7 +3804,7 @@ static char *chat_once(const teacher_cfg_t *c, const char *sys, const anima_turn
     }
     cJSON *req = cJSON_CreateObject();
     cJSON_AddStringToObject(req, "model", c->model);
-    cJSON_AddNumberToObject(req, "temperature", code_mode ? 0.2 : 0.4);
+    req_set_temp(req, c, code_mode ? 0.2 : 0.4);
     cJSON_AddNumberToObject(req, "max_tokens", max_tok);
     cJSON *msgs = cJSON_AddArrayToObject(req, "messages");
     cJSON *m1 = cJSON_CreateObject(); cJSON_AddStringToObject(m1, "role", "system"); cJSON_AddStringToObject(m1, "content", sys); cJSON_AddItemToArray(msgs, m1);
@@ -4032,7 +4052,7 @@ int nucleo_anima_online_longform(const char *topic, const char *tail, int part, 
     } else {
         cJSON *req = cJSON_CreateObject();
         cJSON_AddStringToObject(req, "model", c.model);
-        cJSON_AddNumberToObject(req, "temperature", 0.6);
+        req_set_temp(req, &c, 0.6);
         cJSON_AddNumberToObject(req, "max_tokens", max_tok);
         cJSON *msgs = cJSON_AddArrayToObject(req, "messages");
         cJSON *m1 = cJSON_CreateObject(); cJSON_AddStringToObject(m1, "role", "system");    cJSON_AddStringToObject(m1, "content", sys); cJSON_AddItemToArray(msgs, m1);

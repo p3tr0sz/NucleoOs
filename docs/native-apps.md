@@ -70,6 +70,9 @@ The rules that keep an installed app working across OS updates:
    raw touch pointer (`nucleo_touch_raw`, `nucleo_touch_raw_read`, `nucleo_touch_last`), the Cardputer's screen
    readback (`nucleo_extdisp_screen_size` / `_row`), `lg::settings_list`, `cJSON_IsString` / `cJSON_IsTrue` and
    `__lshrdi3`. First needed by VNC (Remote desktop).
+   Level 10 = level 9 + the microphone (`nucleo_mic_open` / `_read` / `_level` / `_close`, below) and TLS
+   connections (`nucleo_tcp_connect_tls`). First needed by a voice-assistant client (the XiaoZhi protocol:
+   WebSocket + Opus over `wss://`).
 
 Not in v1, on purpose: the web server (`httpd_*`: a module's handlers would outlive it, and the web OS's
 catch-all route is registered last, so a late endpoint is never reached), task creation, raw radio, OTA,
@@ -88,6 +91,62 @@ whatever an app left open when it closes. A store app with `net` gets its Solo b
 decided by the store record before the module loads; the `wifi` games keep opening inline). The Store shows the
 permission before installing, and `tools/store.py` rejects a module that imports `nucleo_tcp_*` without `net`, any
 raw socket/lwIP/Wi-Fi name, or `net` below level 7 (store `docs/rules.md`, "Network, declared").
+
+**TLS (level 10).** `nucleo_tcp_connect_tls(host, port, ms)` opens the same kind of connection over TLS; `_send`,
+`_recv`, `_readable` and `_close` work on it unchanged. The certificate is **always** verified against the
+firmware's CA bundle and the host name: there is no switch to accept any certificate (a server with a self-signed
+certificate on the user's own network is reached with plain `nucleo_tcp_connect`). At most `NUCLEO_TCP_TLS_MAX` (1)
+session at once, because one costs ~30-40 KB of heap while it lives: room for it is what a Solo boot gives a `net`
+app. The handshake runs in steps (esp_tls's async connect), so the wait stays sliced and feeds the watchdog. New
+errors: `NUCLEO_TCP_TLS` (handshake or certificate refused) and `NUCLEO_TCP_NOMEM`.
+
+### Microphone (level 10)
+
+`nucleo_mic.h`: live 16-bit mono PCM at `NUCLEO_MIC_RATE` (16 kHz, the rate every board delivers: the ADV
+decimates its 48 kHz ADC to it). `nucleo_mic_open(16000)`, then `nucleo_mic_read(pcm, max, ms)` (samples, bounded
+in time, watchdog fed), `nucleo_mic_level()` (peak of the last read, 0..100), `nucleo_mic_close()`. There is one mic
+and one owner: the Voice Recorder's takes, the web dictation stream and an app claim the same mic
+(`nucleo_recorder_app_open`, owner `NUCLEO_MIC_APP`), so `open` answers `NUCLEO_MIC_BUSY` while another holds it,
+or while a sound plays. While an app holds it the speaker is off (they share the I2S WS line):
+`nucleo_audio_pcm_open`, `_pcm_write` and `_play` refuse. A voice app records, closes, then plays: push-to-talk
+through `nucleo_app_set_ptt_handler`. `nucleo_mic_open` asks `nucleo_app_mic_allowed()` (`store_apps.cpp`):
+built-in apps may; a store app only when its signed record grants `mic` (perm line `perm mic`; a record without
+the token grants nothing). The framework closes the mic when the app closes. The Store's install screen shows `mic` as "microphone"
+(`app_store.cpp`); the store's tooling must enforce it like `net` (a module importing `nucleo_mic_*` without `mic`,
+or `mic` below level 10, is rejected: store `docs/rules.md`).
+
+**A voice app's Solo boot.** A store app with `mic` gets its Solo boot like a `net` app, with a 20 KB task stack
+instead of 8 KB (`nucleo_store_app_solo_stack_kb` in `store_apps.cpp`, carried across the warm reboot in RTC memory
+and range-checked by `nucleo_app_solo_stack()`; `main.c` falls back to 12 KB when the block is not there): an audio
+codec's frames (Opus's `silk_encode_frame_FIX` alone is 9.5 KB) and a TLS handshake do not fit in 8 KB.
+
+### XiaoZhi (store only, level 10)
+
+`app_xiaozhi.cpp` (UI) + `xz_core.c` (protocol) + libopus 1.5.2 (`firmware/components/opus`, BSD-3-Clause, fixed
+point, unmodified; nothing in the firmware calls it, so none of it is linked into the image). A client of the open
+XiaoZhi protocol (github.com/78/xiaozhi-esp32): the public service (activation code through `/xiaozhi/ota/`) or a
+server of one's own by its `ws://` address. Push-to-talk, half duplex, one phase at a time so the heavy parts never
+share the heap: record (PCM to the SD card) -> encode (encoder 24.6 KB + a 16 KB pseudostack) -> exchange (WebSocket;
+TLS for the public service; the answer's Opus packets to the SD card) -> play (decoder 17.9 KB + 8 KB). The module:
+text 185 KB + rodata 38 KB of the 256 KB scratch, 7 KB RAM (the last four turns included). Identity: a random UUID
+and a random locally administered MAC, kept in secrets, never the radio's own MAC. Host tests: `npm run xiaozhi:test`
+(a whole session against `tools/xiaozhi-host/fake_server.py`: activation, a 3 s question, the answer echoed back and
+played at 48 kHz, replay, history) and the gallery (`npm run ui:apps -- --app xiaozhi`, a stand-in core).
+
+Lessons from the ADV (2026-11-23, against a local xiaozhi-esp32-server):
+- **Play at 48 kHz.** The ES8311 has no MCLK wire and clocks right only at 48 kHz: at 16 kHz a 10.3 s answer played
+  in 7.9 s, broken up. The answer is decoded straight at 48 kHz (Opus's own rate, same decoder memory) into a
+  240 ms-deep queue; the app logs "played N ms of audio in M ms" (9480 / 9479 on the ADV).
+- **No canvas.** The 31 KB off-screen canvas held the heap's largest block, which the encoder needs (24.6 KB in one
+  piece): the app releases it and draws straight to both screens, and so never calls `lg::frame` (which takes the
+  canvas back). Without a canvas a full repaint flickers, so only what changed is repainted (the microphone's
+  ring, the status line); a page is repainted whole only when its text changes.
+- **Pace the question.** xiaozhi-esp32-server decodes incoming audio on a queue: frames sent in a burst followed at
+  once by `listen stop` found nothing decoded. The client sends at twice real time and waits a second before stop.
+- **Wait for Wi-Fi.** The Solo boot joins Wi-Fi in the background; the network steps wait for it.
+- Measured turn on the ADV (a 6.8 s question, a 9.5 s answer): heap 73-82 KB free, the 31.7 KB block intact in every
+  phase; 22 s from the release of GO to the first word (encode 3.2 s, connect + send 5.3 s, server 13.5 s with
+  Vosk + Gemini + Edge TTS and the whole answer received first). Streaming would cut most of it (future work).
 
 ### Secrets (level 7)
 

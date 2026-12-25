@@ -5,6 +5,53 @@ browser Vosk path). Speaker-dependent, fully offline, no PSRAM. It is what the
 **Voice Manager** web app trains via `POST /api/voice/learn` + the `voice/learned`
 WebSocket event.
 
+## Native app: Voice (train, bind, test)
+
+One app, `voice` (it replaces the former Voice Trainer + Voice Lab). It opens in a **Solo boot** (`NX_SOLO | NX_WIFI`):
+the recognizer needs a ~26 KB contiguous block on PTT, which the full OS cannot give (~18 KB largest block there,
+~40 KB in the Solo boot), and Solo has no radio, so it runs fully offline. Four tabs (all strings in it/en/es/fr/de):
+
+| Tab | What it does |
+|---|---|
+| COMMANDS | the trained words, each with the app it opens and its reliability this session. Enter = pick the app (picker over every registered app), U = unbind, R = re-train, Del = delete (also drops its binding) |
+| TRAIN | name a word, hold GO (350 ms) and say it |
+| TEST | hold GO and speak: the word, a confidence verdict + bar, and what would happen. **Test mode** (default) recognizes but does not act; **E** switches to **run** mode where a bound word really opens its app. The mode chip is always visible |
+| INFO | word count, routing, always-on |
+
+With the second screen the whole app is on the 320x240 panel (touch on the content; the Cardputer is the companion
+and holds GO). `PTT` from the home screen needs the same RAM: it works where the heap allows (Solo ANIMA, always-on).
+
+### Training: three takes, averaged
+
+Teaching a word in the Voice app takes **three holds of GO** (`TRAIN_TAKES`): the stored template is the **mean** of the
+three takes (`vdsp_mean_update`, a running mean in 3.3 KB that exists only during the session), which sits closer to any
+later pronunciation than a single take does (host test: closer in 60 of 60 synthetic trials). One take per hold (a second
+burst of the same hold is ignored); a hold that captures nothing reports "too short" and the take is retried without losing
+the ones already in. The accept radius is the loose initial one (6000), widened to 1.5 x the largest distance between the
+takes when they were far apart (`vdsp_learn_radius`), never tightened: the words still tune themselves with use
+(`vdsp_radius_update`, `vdsp_consolidate`). `nucleo_voice_arm_learning_mode(word)` is still the single-take form (the web
+Voice Manager); the app uses `nucleo_voice_arm_learning_takes(word, 3)`. Tip: pick long, distinct words and few of them.
+
+### GO held in the launcher
+
+The recognizer needs a ~26 KB contiguous block (+ its 16 KB task stack while the engine is down). The full OS cannot give
+it (measured on an ADV: 15 KB largest block, 45 KB free, so a PTT there was refused silently), so a hold of GO (350 ms) in
+the launcher asks `nucleo_voice_ptt_possible()` after giving the canvas back. Where the heap can host it (a Solo boot, an
+always-on engine) the session starts in place as before. Where it cannot, the screen says "release GO" and **on release**
+the device reboots into the Voice app's Solo boot (`solo_listen_launch`, one-shot RTC mark, radio off): the app switches to
+run mode and starts the capture by itself (the engine plays its "ready" chime), ends it ~0.7 s after the first recognized
+word or after 9 s, and a bound word opens its app. The panel stays black while it listens (the chime and the done beep are the
+feedback; the stored brightness is never touched) and comes back when the engine is done, on any key, or after 20 s at most. A word
+opened inside this Solo boot replaces the app (its on_exit restores the backlight first); ANIMA, which has its own Solo profile, reboots into it. Esc returns to the full OS. The reboot happens on release, never while
+GO is held: GO is GPIO0, the chip's boot-mode strapping pin. Expect ~7 s from release to listening (the Solo boot).
+
+### Word -> app bindings
+
+`/system/voice/bindings.json` = `{"word":"app-id"}`, matched case-insensitively against the recognized sentence
+(`nucleo_voice_binding_get/set`). When the sentence IS a bound word the engine opens that app directly with
+`nucleo_app_launch_id` — no ANIMA round trip, so no 30 KB worker (which the tight heap cannot always spare). Any other
+sentence still goes to ANIMA as before. Test mode never launches; the result still reports "would open <app>".
+
 ## Pipeline (`nucleo_voice_dsp.c` + `nucleo_voice.c`)
 
 Hold **FN (G0)** and speak. Per spoken word ("burst"):

@@ -92,6 +92,7 @@ extdisp_cfg_t      s_cfg;
 extdisp_decision_t s_dec = { false, false, "not probed" };
 extdisp_probe_t    s_probe;
 extdisp_ctrl_t     s_ctrl = EXTDISP_CTRL_AUTO;   // controller actually driven
+bool               s_forced_file = false;        // mode "on" came from the /sd/extdisp-on tester file
 bool               s_ctrl_read = false;          // ...and whether it was read back (vs assumed / configured)
 uint8_t            s_id_d3[4], s_id_04[4];
 int                s_t0 = -1, s_t1 = -1;
@@ -412,6 +413,7 @@ bool attach(void)
     nucleo_storage_set_sd_pre([]() { if (s_mirror) s_mirror->release_hold(); });
     mirror->set_fit(s_fit);
     mirror->set_ext_off(s_layout == 1);
+    mirror->seed_brightness(d.getBrightness());     // keep the saved level main.c restored (set_pri_off applies it)
     mirror->set_pri_off(s_layout == 2);
     draw_test_card(dev, mirror->origin_y(), mirror->frame_h());
     d.setPanel(mirror);
@@ -443,7 +445,7 @@ struct TouchCtx {
     extdisp_frame_t frame;
     char status1[32];
     // Touch targets (nucleo_touch.h): the set being built by the UI task, and the published one.
-    struct Target { int16_t x, y, w, h; int16_t key; char ch; };
+    struct Target { int16_t x, y, w, h; int16_t key; char ch; bool slide; };   // slide: nucleo_touch_add_slider
     Target tgt_build[NUCLEO_TOUCH_MAX], tgt[NUCLEO_TOUCH_MAX];
     uint8_t ntgt_build, ntgt;
     // Scroll areas (nucleo_touch_add_scroll), built and published with the targets.
@@ -649,6 +651,10 @@ void touch_task(void *)
     bool was_down = false, wake_hold = false, solo_seen = false;
     ScrollTrack sc = {};
     bool was_scroll = false;
+    // The control this touch started on (a list row aside): its drag never becomes arrows. A slider follows it.
+    bool on_ctl = false, slide_on = false;
+    TouchCtx::Target slide = {};
+    int slide_x = -1;
     int64_t t_down = 0;
     bool raw_down = false; int raw_up_n = 0, raw_x = -1, raw_y = -1;
     for (;;) {
@@ -776,6 +782,19 @@ void touch_task(void *)
                 ext_unlock();
                 if (sc.on) { sc.last = ay; sc.acc = 0; sc.hn = 0; sc.lastx = ax; sc.accx = 0; }
             }
+            on_ctl = slide_on = false; slide_x = -1;
+            if (to_screen(solo_seen, sx, sy, &ax, &ay)) {
+                ext_lock();
+                for (int t = 0; t < s_tc->ntgt; t++) {
+                    const TouchCtx::Target &r = s_tc->tgt[t];
+                    if (ax < r.x || ax >= r.x + r.w || ay < r.y || ay >= r.y + r.h) continue;
+                    on_ctl = !nucleo_touch_is_row(r.key, r.ch);
+                    if (r.slide) { slide = r; slide_on = true; }
+                    break;
+                }
+                ext_unlock();
+            }
+            if (slide_on) sc.on = false;              // a slider inside a scroll area is still the slider's touch
             if (s_cfg.diag) ESP_LOGW(TAG, "touch DOWN #%d raw x=%d y=%d -> %d,%d", s_presses, rx, ry, sx, sy);
         } else if (!g.down && was_down && s_cfg.diag) {
             ESP_LOGW(TAG, "touch UP after %d ms (moved %d,%d)", (int)((esp_timer_get_time() - t_down) / 1000),
@@ -784,6 +803,17 @@ void touch_task(void *)
         // Only a real contact sample moves the "where the finger is": the release is debounced over a few
         // EMPTY samples (sx, sy = 0 there), and a tap's meaning is read from this position after it lifts.
         if (g.down && on) { s_last_x = sx; s_last_y = sy; }
+        // A slider: the value where the finger is, at the press and at every pixel column it moves to; y stays on the
+        // track's row so a finger drifting off it still drives this slider.
+        int fx, fy;
+        if (slide_on && g.down && on && to_screen(solo_seen, sx, sy, &fx, &fy)) {
+            fx = fx < slide.x ? slide.x : fx >= slide.x + slide.w ? slide.x + slide.w - 1 : fx;
+            if (fx != slide_x) {
+                slide_x = fx;
+                s_tap_x = fx; s_tap_y = slide.y + slide.h / 2;
+                if (s_touch_input) nucleo_kbd_inject(nucleo_key_t{ NK_CHAR, (char)NUCLEO_TOUCH_FIELD });
+            }
+        }
         if (sc.on && g.down && on) {                 // the finger moves the content, 1:1 (past the tap slop)
             const int ay = solo_seen ? sy - s_hud_h : (s_tc->frame.fh > 0 ? (sy - s_tc->frame.oy) * 135 / s_tc->frame.fh : sy);
             const int ax = solo_seen ? sx : (s_tc->frame.fw > 0 ? (sx - s_tc->frame.ox) * 240 / s_tc->frame.fw : sx);
@@ -812,6 +842,7 @@ void touch_task(void *)
         was_scroll = sc.on;
         for (int i = 0; i < n; i++) {
             if (s_cfg.diag) ESP_LOGW(TAG, "touch -> %s", ev_name(ev[i]));
+            if (slide_on) continue;                   // the slider had this touch: delivered while it moved
             // A hold on a large screen's row or tile (even inside a scroll area): that screen's menu for it.
             if (solo_seen && ev[i] == EXT_EV_BACK && !g.moved && g.down) {
                 const int ty = s_last_y - s_hud_h;
@@ -831,6 +862,9 @@ void touch_task(void *)
                     continue;
                 }
             }
+            if (on_ctl && (ev[i] == EXT_EV_UP || ev[i] == EXT_EV_DOWN || ev[i] == EXT_EV_LEFT || ev[i] == EXT_EV_RIGHT))
+                continue;                             // a drag that began on a control never moves the selection
+            if (on_ctl && ev[i] == EXT_EV_ENTER && g.moved) continue;   // ...and lifting after it is not a tap
             if (scroll_touch && ev[i] != EXT_EV_ENTER) continue;    // a scroll's drag / hold is not an arrow or Back
             if (scroll_touch && ev[i] == EXT_EV_ENTER && g.moved) continue;
             if (ev[i] == EXT_EV_CALIBRATE) {
@@ -965,7 +999,11 @@ void write_report(size_t heap_before, size_t heap_after)
     fprintf(f, "NucleoOS external display report\n");
     fprintf(f, "firmware      %s (%s %s)\n", app->version, app->date, app->time);
     fprintf(f, "board         %s (M5GFX id %d)\n", nucleo_ui_is_adv() ? "Cardputer ADV" : "Cardputer (original)", (int)d.getBoard());
-    fprintf(f, "mode          %s\n", extdisp_mode_str(s_cfg.mode));
+    int src_line = 0;
+    const char *src = nucleo_prefs_extdisp_source(&src_line);
+    if (src_line) fprintf(f, "settings      settings.json %s at line %d: every display setting is at its default\n", src, src_line);
+    else fprintf(f, "settings      settings.json %s%s\n", src, strncmp(src, "read", 4) ? ": every display setting is at its default" : "");
+    fprintf(f, "mode          %s%s\n", extdisp_mode_str(s_cfg.mode), s_forced_file ? " (forced by /sd/extdisp-on)" : "");
     fprintf(f, "controller    setting=%s driven=%s %s\n", extdisp_ctrl_str(s_cfg.controller), extdisp_ctrl_str(s_ctrl),
             s_ctrl_read ? "(read back over SDO)" : s_cfg.controller == EXTDISP_CTRL_AUTO ? "(SDO not answering: assumed)" : "(configured)");
     fprintf(f, "pins          cs=%d dc=%d rst=%d t_cs=%d t_irq=%d bl=%d  (SCK 40 MOSI 14 MISO 39 shared with SD)\n",
@@ -1038,7 +1076,7 @@ extern "C" void nucleo_extdisp_boot(void)
     // Tester shortcut: an empty file /sd/extdisp-on forces mode "on" (a module wired WITHOUT its touch lines,
     // so auto has nothing to fingerprint) without hand-editing settings.json. An explicit "off" still wins.
     if (s_cfg.mode == EXTDISP_AUTO && nucleo_storage_info()->mounted) {
-        if (FILE *m = fopen(NUCLEO_SD_MOUNT "/extdisp-on", "r")) { fclose(m); s_cfg.mode = EXTDISP_ON; }
+        if (FILE *m = fopen(NUCLEO_SD_MOUNT "/extdisp-on", "r")) { fclose(m); s_cfg.mode = EXTDISP_ON; s_forced_file = true; }
     }
 
     // Sense and probe only where the rules allow touching pins at all (ADV, not off, valid pins).
@@ -1053,6 +1091,13 @@ extern "C" void nucleo_extdisp_boot(void)
     s_dec = extdisp_decide(&s_cfg, &s_probe);
     if (s_dec.attach && !attach()) s_dec.attach = false;
     ESP_LOGW(TAG, "mode=%s -> %s: %s", extdisp_mode_str(s_cfg.mode), s_dec.attach ? "ON" : "off", s_dec.reason);
+    int src_line = 0;
+    const char *src = nucleo_prefs_extdisp_source(&src_line);
+    if (strcmp(src, "read")) {    // display.* keys not (all) applied: say so, the defaults would look like a choice
+        bool read = !strncmp(src, "read", 4);
+        if (src_line) ESP_LOGW(TAG, "settings.json %s at line %d: display settings at their defaults", src, src_line);
+        else ESP_LOGW(TAG, "settings.json %s%s", src, read ? "" : ": display settings at their defaults");
+    }
     // Touch only with a panel up AND a touch controller that answered: otherwise no task, no lock, no state.
     if (s_dec.attach && s_dec.touch && (s_touch_input || s_cfg.diag) && touch_prepare(s_dev, s_mirror)) {
         draw_chrome();                              // soft keys replace the test card (input on)
@@ -1317,7 +1362,14 @@ extern "C" void nucleo_touch_add_pad(int x, int y, int w, int h, int step)
 extern "C" void nucleo_touch_add(int x, int y, int w, int h, int key, char ch)
 {
     if (!s_tc || s_tc->ntgt_build >= NUCLEO_TOUCH_MAX || w <= 0 || h <= 0) return;
-    s_tc->tgt_build[s_tc->ntgt_build++] = TouchCtx::Target{ (int16_t)x, (int16_t)y, (int16_t)w, (int16_t)h, (int16_t)key, ch };
+    s_tc->tgt_build[s_tc->ntgt_build++] = TouchCtx::Target{ (int16_t)x, (int16_t)y, (int16_t)w, (int16_t)h, (int16_t)key, ch, false };
+}
+
+extern "C" void nucleo_touch_add_slider(int x, int y, int w, int h)
+{
+    if (!s_tc || s_tc->ntgt_build >= NUCLEO_TOUCH_MAX || w <= 0 || h <= 0) return;
+    s_tc->tgt_build[s_tc->ntgt_build++] = TouchCtx::Target{ (int16_t)x, (int16_t)y, (int16_t)w, (int16_t)h,
+                                                            (int16_t)NK_CHAR, (char)NUCLEO_TOUCH_FIELD, true };
 }
 
 extern "C" void nucleo_touch_commit(void)

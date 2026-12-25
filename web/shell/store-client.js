@@ -238,7 +238,7 @@ export function viaStore(list, storeBase) {
 }
 
 // deps: fetch (network, for the store), dev (the device: readText(path) -> string|null, writeBytes(path, bytes),
-// mkdir(path), move(from, to), remove(path)), caps (array), appsDir (paths.apps), storeBase (paths.store), now (ms).
+// mkdir(path), move(from, to), remove(path), and optionally apps() -> [{ id, store }], the device's /api/apps), caps (array), appsDir (paths.apps), storeBase (paths.store), now (ms).
 export function makeStore({ fetch = globalThis.fetch, dev, caps = [], appsDir = '', storeBase = '', now = () => Date.now(), keys = STORE_KEYS, sourceList = SOURCES } = {}) {
   sourceList = viaStore(sourceList, storeBase);
   // the device's capabilities, and the web OS's own core level (core.1 … core.N): a store app that needs a newer
@@ -260,7 +260,9 @@ export function makeStore({ fetch = globalThis.fetch, dev, caps = [], appsDir = 
 
   // The sources this device can see.
   function sources() {
-    return sourceList.filter((s) => fits(s.needs, have)).map((s) => ({ ...s, installable: s.install === 'browser' ? canInstall : false }));
+    // deviceStore: where the browser cannot install yet, the device's own store may (the Cardputer's has a Web app tab).
+    return sourceList.filter((s) => fits(s.needs, have))
+      .map((s) => ({ ...s, installable: s.install === 'browser' ? canInstall : false, deviceStore: have.has('apps.nap') }));
   }
 
   async function installedCode(id) {
@@ -268,6 +270,13 @@ export function makeStore({ fetch = globalThis.fetch, dev, caps = [], appsDir = 
     const t = await dev.readText(appsDir + '/' + id + '/.package.sig').catch(() => null);
     if (!t) return 0;
     try { return parsePackage(t).version_code; } catch { return 0; }
+  }
+
+  // Ids the device already serves as its own: shipped with the OS, or put there by its native store. They win over a
+  // copy installed from here, which would never be seen. An unreadable list hides nothing.
+  async function ownIds() {
+    const list = canInstall && dev.apps ? await Promise.resolve().then(() => dev.apps()).catch(() => null) : null;
+    return new Set((Array.isArray(list) ? list : []).filter((a) => a && a.id && a.store !== true).map((a) => a.id));
   }
 
   // A source's catalog: verified, rollback-checked, and only the apps this device can run.
@@ -295,11 +304,12 @@ export function makeStore({ fetch = globalThis.fetch, dev, caps = [], appsDir = 
       await dev.writeBytes(statePath(src.id), enc.encode(JSON.stringify({ serial: idx.serial }))).catch(() => {});
     }
     const kinds = src.channel === 'web' ? ['web'] : ['native'];
+    const own = src.install === 'browser' ? await ownIds() : new Set();
     const apps = [];
     for (const a of idx.apps) {
       if (!kinds.includes(a.kind) || !fits(a.requires, have)) continue;
       const installed = src.install === 'browser' ? await installedCode(a.id) : 0;
-      apps.push({ ...a, installed, update: installed > 0 && a.version_code > installed });
+      apps.push({ ...a, installed, update: installed > 0 && a.version_code > installed, onDevice: own.has(a.id) });
     }
     return { source: src, serial: idx.serial, apps };
   }

@@ -55,6 +55,7 @@ extern "C" {
 #include "nucleo_surface.h"     // large (external 320x240) vs compact surface for the launcher home
 #include "nucleo_touch.h"       // touch targets: apps mark what a tap on the external panel means
 #include "nucleo_tcp.h"         // apps' TCP connections: closed with the app
+#include "nucleo_mic.h"         // apps' microphone: closed with the app
 #include "nucleo_extdisp.h"     // /api/screen?display=ext: the external panel, rebuilt from the internal one
 
 // Network info (resolved at link; declared here for the stub screen, no component dep).
@@ -77,6 +78,8 @@ extern "C" void nucleo_ui_set_brightness(unsigned char b);
 enum { SOLO_NONE = 0, SOLO_ANIMA = 1, SOLO_RECORDER = 2, SOLO_APPID = 3, SOLO_REMOTE = 4 };  // 3 = open the app named in s_solo_id; 4 = Web Client server-Solo (httpd + auth UP, everything else off)
 RTC_NOINIT_ATTR static uint32_t s_solo_req;
 RTC_NOINIT_ATTR static char     s_solo_id[24];   // SOLO_APPID target app id (e.g. "slots") — survives the warm reboot
+RTC_NOINIT_ATTR static uint32_t s_solo_stack_kb; // its Solo task stack in KB (0 = the default 8), checked on read
+extern "C" int nucleo_store_app_solo_stack_kb(const char *id);   // store_apps.cpp: a store app's stack need
 RTC_NOINIT_ATTR static char     s_solo_open_file[256];   // "open with" path for a Solo target (Files -> .nfv): rides the warm reboot too
 static char s_open_file[256] = "";               // "open with" handoff: Files passes the exact file; the viewer's on_enter consumes it
 static bool s_solo_active = false;
@@ -100,6 +103,17 @@ extern "C" bool nucleo_app_wifi_skip_take(void)
 {
     if (s_wifi_skip_once != WIFI_SKIP_MAGIC) return false;
     s_wifi_skip_once = 0;
+    return true;
+}
+// "Hold GO in the launcher" on a heap that cannot host the recognizer (the full OS) reboots into the Voice app's
+// Solo boot and asks it to start listening by itself: this one-shot RTC mark rides the warm reboot. Magic-guarded
+// (RTC_NOINIT is garbage on a cold boot), cleared on any non-software reset, and honoured only by the voice app.
+#define SOLO_LISTEN_MAGIC 0x4C535354u   // 'LSST'
+RTC_NOINIT_ATTR static uint32_t s_solo_listen;
+extern "C" bool nucleo_app_solo_listen_take(void)
+{
+    if (!s_solo_active || s_solo_app != SOLO_APPID || strcmp(s_solo_id, "voice") || s_solo_listen != SOLO_LISTEN_MAGIC) return false;
+    s_solo_listen = 0;                      // consumed: a later entry of the app does not listen by itself
     return true;
 }
 // Did the PREVIOUS boot run the Web Client server-Solo profile? A crash lands in the full OS (see the
@@ -139,6 +153,7 @@ extern "C" void nucleo_app_solo_request(int app) { s_solo_req = SOLO_MAGIC_BASE 
 extern "C" void nucleo_app_solo_request_id(const char *id)
 {
     snprintf(s_solo_id, sizeof s_solo_id, "%s", (id && id[0]) ? id : "");
+    s_solo_stack_kb = (uint32_t)nucleo_store_app_solo_stack_kb(s_solo_id);
     s_solo_req = SOLO_MAGIC_BASE | SOLO_APPID;
     wait_recorder_idle_then_restart();   // never returns
 }
@@ -150,7 +165,7 @@ extern "C" bool nucleo_anima_solo_pending(void)
     // Honor the Solo latch ONLY on a clean software reboot (our esp_restart). A COLD boot / brownout leaves
     // RTC_NOINIT as garbage (could match a magic -> spurious Solo), and a PANIC/WDT during Solo would else
     // re-enter Solo -> reboot loop. ESP_RST_SW gates both: a crash lands in the FULL OS, deterministically.
-    if (esp_reset_reason() != ESP_RST_SW) { s_solo_req = 0; return false; }
+    if (esp_reset_reason() != ESP_RST_SW) { s_solo_req = 0; s_solo_listen = 0; return false; }
     if (s_solo_req == ANIMA_SOLO_MAGIC) { s_solo_req = 0; s_solo_active = true; s_solo_app = SOLO_ANIMA; }   // consume once, latch
     else if ((s_solo_req & 0xFFFFFF00u) == SOLO_MAGIC_BASE) { s_solo_app = (int)(s_solo_req & 0xFF); s_solo_req = 0; s_solo_active = true; }
     if (s_solo_active && s_solo_app == SOLO_REMOTE) s_server_solo_mark = SERVER_SOLO_MARK;   // this boot IS server-Solo
@@ -161,10 +176,25 @@ extern "C" int  nucleo_app_solo_app(void) { return s_solo_app; }   // SOLO_ANIMA
 // Per-profile policy (owned here, not hardcoded in main.c): only ANIMA Solo needs speech (TTS + voice/PTT).
 // The Recorder Solo (and any future non-speech profile) skips them to free heap for the cloud TLS.
 extern "C" bool nucleo_app_solo_needs_speech(void) { return s_solo_app == SOLO_ANIMA; }
+// The Voice app (train, bind, test words) needs the recognizer engine in their Solo boot, but NOT TTS:
+// the engine's PTT gate wants a ~26 KB contiguous block and its ANIMA worker a 30 KB stack, which only the
+// fresh Solo heap (~32 KB largest) can give — the full OS leaves ~18 KB (issue #14).
+extern "C" bool nucleo_app_solo_needs_voice(void)
+{
+    return s_solo_app == SOLO_APPID && !strcmp(s_solo_id, "voice");
+}
 // Generic Solo target (a heavy game via NX_SOLO, not ANIMA/Recorder): main.c registers ALL builtins in this
 // case so the run loop's launch_id(s_solo_id) finds the game (registration is just pointers — cheap; the
 // RAM win is from skipping httpd/mDNS, not from registering fewer apps). No speech/TTS brought up.
 extern "C" bool nucleo_app_solo_is_generic(void) { return s_solo_app == SOLO_APPID; }
+// The generic Solo target's task stack in bytes, 0 = the default. A voice app (store permission "mic") runs an
+// audio codec and a TLS handshake on its own task: 8 KB is not enough (Opus's SILK encoder alone has a 9.5 KB
+// frame). RTC_NOINIT survives only a software reboot and is range-checked, so garbage can never ask for more.
+extern "C" uint32_t nucleo_app_solo_stack(void)
+{
+    if (s_solo_app != SOLO_APPID || s_solo_stack_kb < 8 || s_solo_stack_kb > 24) return 0;
+    return s_solo_stack_kb * 1024u;
+}
 // Web Client server-Solo: unlike every other Solo profile, main.c KEEPS httpd + auth (the pairing PIN)
 // up — the web OS needs a server to talk to. Everything else (offline L1, voice, TTS, IR, recorder,
 // calendar) stays down, so the browser's first, heaviest shell load meets a fresh, unfragmented heap
@@ -188,6 +218,7 @@ RTC_NOINIT_ATTR static uint32_t s_reopen_req;
 extern "C" void nucleo_app_request_reopen_recorder(void) { s_reopen_req = REOPEN_RECORDER_MAGIC; }
 static bool reopen_recorder_pending(void) { return esp_reset_reason() == ESP_RST_SW && s_reopen_req == REOPEN_RECORDER_MAGIC; }
 extern "C" const char *nucleo_anima_take_launch(void);   // ANIMA "open app" handoff (RTC, one-shot, only after ESP_RST_SW)
+extern "C" void nucleo_anima_stage_launch(const char *id);   // ...and its writer (app_anima.cpp)
 
 // ---- shared display brightness ----------------------------------------------
 static int s_brightness = 100;                 // percent; the Control Center + video share this
@@ -437,6 +468,14 @@ void nucleo_app_register(const nucleo_app_def_t *app)
 
 // Read access for the menu builder (plain C++ linkage; see launcher_menu.cpp).
 int                     nucleo_app_count(void) { return s_app_count; }
+// id + registry name of app i (the Voice app's "open with" picker); false when out of range.
+extern "C" bool nucleo_app_info_at(int i, const char **id, const char **title)
+{
+    if (i < 0 || i >= s_app_count) return false;
+    if (id)    *id    = s_apps[i].id;
+    if (title) *title = s_apps[i].name;
+    return true;
+}
 
 // Apps installed from the store (store_apps.cpp) live in the TAIL of the registry, after every built-in
 // app: replacing them as a block never moves a built-in's index (the app in the foreground, the Store, is
@@ -498,7 +537,6 @@ extern "C" void nucleo_register_payloads(void);
 extern "C" void nucleo_register_weather(void);
 
 extern "C" void nucleo_register_voice(void);
-extern "C" void nucleo_register_voicelab(void);
 extern "C" void nucleo_register_ssh(void);
 extern "C" void nucleo_register_wifi(void);
 extern "C" void nucleo_register_mail(void);   // SMTP mail client (Gmail/Outlook/Yahoo/iCloud)
@@ -615,7 +653,7 @@ void nucleo_app_register_builtins(void)
     // Messaging: device-to-device / mail
     nucleo_register_mail(); nucleo_register_link(); nucleo_register_swarm();
     // System (settings, device, voice control)
-    nucleo_register_wifi(); nucleo_register_info(); nucleo_register_sysmon(); nucleo_register_theme(); nucleo_register_notify(); nucleo_register_voice(); nucleo_register_voicelab(); nucleo_register_updates();
+    nucleo_register_wifi(); nucleo_register_info(); nucleo_register_sysmon(); nucleo_register_theme(); nucleo_register_notify(); nucleo_register_voice(); nucleo_register_updates();
     // Security (authorized testing)
     nucleo_register_evilportal(); nucleo_register_wifiatk(); nucleo_register_beacon(); nucleo_register_sniffer(); nucleo_register_ethernet(); nucleo_register_ble(); nucleo_register_sentinel(); nucleo_register_airspace(); nucleo_register_presence(); nucleo_register_store(); nucleo_register_fido(); nucleo_register_payloads();
 }
@@ -641,6 +679,7 @@ static bool s_torch = false;               // global flashlight overlay active (
 static int  s_torch_prev_bright = 100;     // brightness to restore when the torch overlay closes
 static void (*s_app_tab)(void) = nullptr;  // foreground app's TAB handler (else Control Center)
 static bool (*s_app_back)(int key) = nullptr; // foreground app's Back/Esc/Left interceptor (gets the key; else close_app)
+static bool (*s_app_typing)(void) = nullptr;  // foreground app's "a text field has the focus" query (; . , / are typed)
 static bool s_app_direct = false;          // app freed the shared canvas -> draw direct, don't re-acquire
 static bool s_cc_canvas_borrowed = false;  // CC re-acquired the canvas from a direct-draw app; release on close
 static bool s_app_fullscreen = false;      // app reclaims the hint-bar rows: blit clipped to H, footer not drawn
@@ -794,7 +833,17 @@ static bool app_ram_alloc(const nucleo_app_def_t *def)
 static void companion_cb(void *g) { launcher_render_companion((lgfx::LovyanGFX *)g); }
 // Two-screen apps: their compact frame (composited in the shared canvas) goes to the Cardputer's panel.
 static M5Canvas *s_compact_cv = nullptr;
-static void compact_cb(void *g) { if (s_compact_cv) s_compact_cv->pushSprite((lgfx::LovyanGFX *)g, 0, 0); }
+// The ADV's canvas is fitted to 130 rows (nucleo_screen_acquire): the Cardputer's last rows lie below it and kept
+// whatever was drawn there before (the launcher's companion keys under the screensaver's status). They get the
+// colour of the canvas' own bottom row, so the frame reads as one piece. No-op with a full-height canvas.
+static void compact_cb(void *g)
+{
+    if (!s_compact_cv) return;
+    lgfx::LovyanGFX *panel = (lgfx::LovyanGFX *)g;
+    s_compact_cv->pushSprite(panel, 0, 0);
+    const int ch = s_compact_cv->height(), ph = panel->height();
+    if (ch > 0 && ch < ph) panel->fillRect(0, ch, panel->width(), ph - ch, (uint16_t)s_compact_cv->readPixel(0, ch - 1));
+}
 // A direct-draw app (no canvas: it gave the 32 KB back) on two screens: its compact frame is drawn straight on the
 // Cardputer's own panel. Without this its on_draw never ran there and the small screen kept the launcher's last frame.
 static const nucleo_app_def_t *s_compact_def;
@@ -864,6 +913,7 @@ static void open_app_def(const nucleo_app_def_t *def)
         return;
     }
     s_app_tab = nullptr;                        // each app starts without a TAB claim; on_enter may set one
+    s_app_typing = nullptr;
     s_app_back = nullptr; s_app_direct = false; s_app_fullscreen = false; s_app_keep_awake = false; // ...nor a Back claim / direct-draw / fullscreen pin; on_enter may set them
     s_app_ptt = nullptr;                        // ...nor a GO-hold (PTT) claim; the recorder sets it on_enter
     s_app_poll = nullptr;                       // ...nor a per-loop data poll; a live app (mic spectrum) sets it on_enter
@@ -892,6 +942,25 @@ static void open_app_def(const nucleo_app_def_t *def)
 // ALREADY in Solo — the Solo boot's own open of the target must run for real, not reboot again (else loop).
 static bool maybe_solo_launch(int idx)
 {
+    // ANIMA runs on its own Solo profile (a 26 KB task, the radio up): opened from ANOTHER app's Solo boot (the Voice app
+    // listening for a word) it would run on that boot's 8 KB task with no radio, so reboot into ITS Solo instead.
+    if (idx >= 0 && s_solo_active && s_solo_app == SOLO_APPID && !strcmp(s_apps[idx].id, "anima")) {
+        launcher_capture_return();
+        nucleo_anima_solo_request();                       // never returns
+        return true;
+    }
+    // Any other app opened from the Voice Solo boot (a bound word heard after GO was held in the launcher, issue #20):
+    // that boot has no radio and no httpd, and the word is matched on the voice task, so an inline open ran the app
+    // there, on that heap and without Wi-Fi (Weather crashed back to the launcher). Stage it in the RTC launch slot
+    // and reboot into the full OS, whose run loop opens it like a launcher tap — an NX_SOLO app then still gets its
+    // own Solo boot with its Wi-Fi/BLE flags. The slot holds 15 characters; a longer id keeps the inline open.
+    if (idx >= 0 && s_solo_active && s_solo_app == SOLO_APPID && !strcmp(s_solo_id, "voice")
+        && strcmp(s_apps[idx].id, "voice") && strlen(s_apps[idx].id) < 16) {
+        nucleo_anima_stage_launch(s_apps[idx].id);
+        nucleo_native_trace(s_apps[idx].id, "voice solo -> full OS");
+        wait_recorder_idle_then_restart();                 // never returns
+        return true;
+    }
     if (s_solo_active || idx < 0) return false;
     // A store app opens inline, except a NATIVE game: it gets the same fresh-heap Solo boot as a built-in one
     // (main.c syncs the store apps in that boot so launch_id finds it; the id must fit the RTC slot).
@@ -934,6 +1003,17 @@ static bool maybe_solo_launch(int idx)
     nucleo_app_solo_request_id(a->id);   // never returns (warm reboot into Solo)
     return true;
 }
+// GO held in the launcher on a heap that cannot host the recognizer: reboot into the Voice app's Solo boot (a fresh
+// heap, no radio: ~40 KB contiguous) with the one-shot "listen by yourself" mark. Called when GO is RELEASED, never
+// while it is held: GPIO0 is the chip's boot-mode strapping pin and must be high when the reset happens.
+static void solo_listen_launch(void)
+{
+    nucleo_app_wifi_skip_next_boot();       // the radio would halve the block the recognizer needs
+    s_solo_listen = SOLO_LISTEN_MAGIC;
+    launcher_capture_return();               // the return boot restores the launcher where it was
+    nucleo_native_trace("voice", "solo listen reboot");
+    nucleo_app_solo_request_id("voice");     // never returns
+}
 extern "C" void nucleo_settings_search_preset(const char *q);   // app_wifi.cpp
 extern "C" void nucleo_settings_onboard(void);                  // app_wifi.cpp: next open = first-boot network step
 extern "C" bool nucleo_setup_onboarding(void);                  // nucleo_setup.c
@@ -968,7 +1048,7 @@ static void launch_by_id(const char *id)
     s_active = -1;                                        // nothing in the foreground while a module may be swapped
     // Every hook the outgoing app set dies with it HERE, not only if the incoming one opens: loading a native
     // app may unmap the outgoing one's code, and a hook left behind would jump into it.
-    s_app_tab = nullptr; s_app_back = nullptr; s_app_poll = nullptr; s_app_ptt = nullptr; s_g0_app_ptt = nullptr;
+    s_app_tab = nullptr; s_app_back = nullptr; s_app_typing = nullptr; s_app_poll = nullptr; s_app_ptt = nullptr; s_g0_app_ptt = nullptr;
     if (is_dynamic(idx)) nucleo_store_app_prepare(&s_apps[idx]);   // a native app: load its module now
     s_active = idx; s_stub = nullptr;
     open_app_def(&s_apps[idx]);
@@ -1076,11 +1156,12 @@ static void close_app(void)
     // in nucleo_screen() covers the slower cases.
     for (int i = 0; i < 6 && !nucleo_screen_acquire(); i++) vTaskDelay(pdMS_TO_TICKS(25));
     s_app_tab = nullptr;                        // app gone -> TAB returns to the Control Center
-    s_app_back = nullptr; s_app_direct = false; // ...Back returns to close, drawing back to buffered
+    s_app_back = nullptr; s_app_typing = nullptr; s_app_direct = false; // ...Back returns to close, drawing back to buffered
     if (s_app_fullscreen) { s_app_fullscreen = false; s_hint_dirty = true; } // restore the footer on app close
     s_app_keep_awake = false;
     nucleo_touch_raw(false);                    // ...the panel's touch back to targets and gestures
     nucleo_tcp_close_all();                     // ...and no connection outlives the app that opened it
+    nucleo_mic_close_all();                     // ...nor its microphone (the speaker is free again)
     s_app_ptt = nullptr;                        // ...GO-hold returns to the voice recognizer
     s_app_poll = nullptr;                       // ...no live app polling once back at the launcher
     launcher_render_reset_hint_colors();        // restore the default dark footer for the launcher
@@ -1142,6 +1223,7 @@ void nucleo_app_set_tab_handler(void (*fn)(void)) { s_app_tab = fn; }
 void nucleo_app_set_back_handler(bool (*fn)(int key)) { s_app_back = fn; }
 void nucleo_app_set_ptt_handler(void (*fn)(bool on)) { s_app_ptt = fn; }
 void nucleo_app_set_poll_handler(bool (*fn)(void)) { s_app_poll = fn; }
+void nucleo_app_set_typing_handler(bool (*fn)(void)) { s_app_typing = fn; }
 void nucleo_app_set_direct_draw(bool on)
 {
     s_app_direct = on;
@@ -2011,6 +2093,7 @@ void nucleo_app_run(void)
     gpio_config(&g0cfg);
     int64_t g0_down_ms = 0; int64_t g0_cooldown_ms = 0;
     bool    g0_ptt = false;                    // this press already crossed into a talk-hold (PTT engaged)
+    bool    g0_solo_listen = false;            // this hold could not start a voice session here: on release, reboot into the Voice app
     // (the app PTT handler latched for a GO hold is s_g0_app_ptt, file scope: an app switch can drop it)
     int64_t g0_dark_since = 0;                 // when the PTT low-power blank started (safety-timeout anchor)
 
@@ -2258,13 +2341,28 @@ void nucleo_app_run(void)
                     s_voice_dark = true; g0_dark_since = now;
                     nucleo_ui_set_brightness(0);                   // backlight off; the stored level (s_brightness) is untouched
                     if (!s_app_direct) nucleo_app_release_buffers();
-                    nucleo_voice_ptt(true);                        // engine up + "ready" chime, then it captures
+                    if (!s_solo_active && !nucleo_voice_ptt_possible()) {
+                        // Even with the canvas given back this heap cannot host the recognizer (the full OS keeps ~15 KB
+                        // contiguous, it needs 26 KB + its task stack): starting it would be refused silently. Undo the
+                        // blank and tell the user to release: the Voice app's Solo boot has the room and listens by itself.
+                        s_voice_dark = false;
+                        nucleo_app_set_brightness(s_brightness);
+                        d.fillScreen(BG);
+                        s_dirty = true; s_chrome_dirty = true; s_hint_dirty = true; s_remote_force = true;
+                        g0_solo_listen = true;
+                        snprintf(s_notify_title, sizeof s_notify_title, "%s", "Voice");
+                        snprintf(s_notify_body, sizeof s_notify_body, "%s", TR5("Rilascia GO: avvio l'ascolto", "Release GO: starting to listen", "Suelta GO: empiezo a escuchar", "Relachez GO : j'ecoute", "GO loslassen: Zuhoeren startet"));
+                        s_notify_show = true; s_notify_at = now;
+                    } else {
+                        nucleo_voice_ptt(true);                    // engine up + "ready" chime, then it captures
+                    }
                 }
             }
         } else {                                               // released
             if (g0_down_ms) ESP_LOGW("g0", "up after %d ms ptt=%d cooldown=%d", (int)(now - g0_down_ms), (int)g0_ptt, (int)(now < g0_cooldown_ms));
             if (g0_ptt) {
                 if (s_g0_app_ptt) { s_g0_app_ptt(false); s_g0_app_ptt = nullptr; }  // app PTT (recorder): stop + end cue
+                else if (g0_solo_listen) { g0_solo_listen = false; g0_ptt = false; g0_down_ms = 0; solo_listen_launch(); }   // never returns
                 else            { nucleo_voice_ptt(false); }                  // voice PTT → recognize (screen dark until end beep)
                 g0_ptt = false;
             } else if (g0_down_ms != 0 && now - g0_down_ms >= 30 && now >= g0_cooldown_ms) {
@@ -2337,6 +2435,9 @@ void nucleo_app_run(void)
         static nucleo_key_t s_held = { NK_NONE, 0 };
         nucleo_key_t nk = s_held.key != NK_NONE ? s_held : nucleo_kbd_read();
         s_held = nucleo_key_t{ NK_NONE, 0 };
+        // A text field has the focus: bare ; . , / are the characters they print, not arrows (nor the Left that
+        // closes the app). Fn/Ctrl + the key stays the arrow.
+        if (s_active >= 0 && s_app_typing && !s_gamefront && s_app_typing()) nucleo_kbd_legend_typed(&nk);
         if (nk.key != NK_NONE) {
             last_act = now;                      // any key counts as activity (resets the idle screen-off timer)
             // Capture: Fn+P is an OS-wide screenshot -> a real full-frame image in /data/Screenshots

@@ -110,6 +110,17 @@ static void cc_scene(std::initializer_list<int> keys)
     for (int i = 0; i < 40 && launcher_render_control_center_animating(); i++) launcher_render_control_center();
 }
 
+// A finger dragging the focused brightness knob: one full paint, then only the incremental repaints the device makes
+// per step (large: direct to the panel). Whatever a move leaves behind (a bitten focus ring, a stray knob) stays.
+static void cc_drag_scene(void)
+{
+    cc_scene({ NK_DOWN });
+    for (int k : { NK_RIGHT, NK_RIGHT, NK_LEFT, NK_LEFT, NK_LEFT, NK_LEFT, NK_RIGHT, NK_LEFT, NK_LEFT }) {
+        launcher_render_control_center_key(k, 0);
+        launcher_render_control_center();
+    }
+}
+
 static int item_index(const char *id)   // the visible-list index of an item of the current menu
 {
     for (int i = 0; i < launcher_visible_count(); i++) if (!strcmp(launcher_nth_visible(i)->id, id)) return i;
@@ -135,6 +146,15 @@ static const Scene SCENES[] = {
     { "home",        [] { launcher_reset(); draw_launcher(); } },
     { "home-row3",   [] { launcher_reset(); launcher_set_sel(3); draw_launcher(); } },
     { "home-end",    [] { launcher_reset(); launcher_set_sel(launcher_visible_count() - 1); draw_launcher(); } },   // the last tile: scrolled
+    // The minute turns on the idle Home: the panel's bar is composed off-screen (frame_rect) in the canvas that still
+    // holds the grid's last strip. Drawn on the panel instead, the bar was covered by those stale bytes: the bottom
+    // row of tiles, cut in half, above the first one.
+    { "home-minute", [] { launcher_reset(); draw_launcher(); launcher_render_clock_tick(); g_host.wall += 60;
+                          launcher_render_clock_tick(); } },
+    // A drag on the panel grid (Games: five rows) that stops 42 px down (more than half a row), then the finger lifts: the grid settles
+    // on the next whole row instead of leaving the top row cut in half (the band always shows three whole rows).
+    { "games-drag",  [] { go_category("Games", 0); draw_launcher(); for (int i = 0; i < 7; i++) launcher_render_grid_view(1);
+                          g_host.now_us += 250000; draw_launcher(); } },
     { "cat-office",  [] { go_category("Office", 0); draw_launcher(); } },
     { "cat-system",  [] { go_category("System", 0); draw_launcher(); } },
     { "cat-media",   [] { go_category("Media", 0); draw_launcher(); } },             // long two-line titles (Voice Recorder)
@@ -166,6 +186,7 @@ static const Scene SCENES[] = {
     { "companion-find",  [] { type("cal"); launcher_render_companion(&d); } },
     { "cc",          [] { cc_scene({}); } },
     { "cc-bright",   [] { cc_scene({ NK_DOWN }); } },                              // brightness card centred
+    { "cc-drag",     [] { cc_drag_scene(); } },                                    // the knob moved step by step, incremental
     { "cc-xbright",  [] { cc_scene({ NK_DOWN, NK_DOWN }); } },                     // ADV: the second screen's brightness
     { "cc-volume",   [] { cc_scene({ NK_DOWN, NK_DOWN, NK_DOWN }); } },            // scrolled to mid-column
     { "cc-web",      [] { cc_scene({ NK_DOWN, NK_DOWN, NK_DOWN, NK_DOWN, NK_RIGHT }); } },  // bottom: IP + pairing PIN
@@ -182,6 +203,7 @@ extern "C" void nucleo_app_register(const nucleo_app_def_t *a) { if (s_live_n < 
 extern "C" void nucleo_app_set_tab_handler(void (*fn)(void)) { s_tab = fn; }
 extern "C" void nucleo_app_set_back_handler(bool (*fn)(int)) { s_back = fn; }
 extern "C" unsigned int nucleo_app_repaint_gen(void) { return s_gen; }
+extern "C" void nucleo_app_set_typing_handler(bool (*)(void)) {}   // the gallery (gallery.cpp) drives key conversion
 extern "C" bool nucleo_app_launch_id(const char *) { return false; }
 extern "C" void nucleo_app_set_dynamic(const nucleo_app_def_t *defs, int n) {   // store apps: append to the live table
     for (int i = 0; i < n && s_live_n < 8; i++) s_live[s_live_n++] = defs[i];
@@ -517,9 +539,9 @@ static const Scene *find_scene(const char *surface, const char *scene)
     return nullptr;
 }
 
-static const char *const LARGE_SCENES[] = { "home", "home-row3", "home-end", "cat-office", "cat-media", "cat-games", "cat-games-end", "search-set", "search-none",
+static const char *const LARGE_SCENES[] = { "home", "home-row3", "home-end", "home-minute", "games-drag", "cat-office", "cat-media", "cat-games", "cat-games-end", "search-set", "search-none",
                                               "menu", "menu-store", "menu-info", "menu-confirm",
-                                              "cc", "cc-xbright", "cc-volume", "cc-web", "cc-restart" };
+                                              "cc", "cc-drag", "cc-xbright", "cc-volume", "cc-web", "cc-restart" };
 
 static void list_all(void)
 {

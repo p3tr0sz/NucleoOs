@@ -42,6 +42,7 @@
 #include "nucleo_ui.h"
 #include "nucleo_codec.h"   // board-aware mic HAL (PDM original / ES8311 ADC on ADV)
 #include <string.h>
+#include <strings.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <limits.h>
@@ -130,10 +131,18 @@ static TaskHandle_t s_task               = NULL; // NULL=down, PENDING=creating
 static volatile bool s_run               = false;
 static portMUX_TYPE s_life_mux           = portMUX_INITIALIZER_UNLOCKED;
 static int64_t      s_learn_deadline_us  = 0;
+#define VOICE_TASK_STACK 16384   // the engine task's own stack: carved out of the heap BEFORE its buffers
 static void voice_task(void *arg);
 static void voice_recompute(void);
 static void voice_hold_set(uint32_t bit, bool on);
 static bool        s_learning_mode        = false;
+// Multi-take training (engine task owns the data; the arm functions only set the plan and the `fresh` request).
+#define VOICE_LEARN_MAX_TAKES 5
+static volatile int  s_learn_total = 1, s_learn_done = 0;   // takes wanted · takes kept
+static volatile bool s_learn_fresh = false;                  // a new session was armed: the engine drops the old mean
+static vdsp_template *s_learn_base = NULL;                   // the running mean (3.3 KB, only while a session is open)
+static int32_t       s_learn_spread = 0;                     // largest distance of a take to the running mean
+static uint32_t      s_ptt_gen = 0, s_learn_take_gen = 0;    // one take per hold: the hold that gave the last take
 static char        s_learning_word[32]    = {0};
 
 static vdsp_ctx   *s_ctx                  = NULL;   // ~7 KB precomputed tables (cache)
@@ -161,6 +170,7 @@ static portMUX_TYPE s_intro_mux           = portMUX_INITIALIZER_UNLOCKED;
 static volatile nucleo_voice_learn_t s_learn_result = NUCLEO_VOICE_LEARN_NONE;
 static nucleo_voice_match_t  s_last_match  = {0};
 static nucleo_voice_result_t s_last_result = {0};
+static volatile bool s_bound_only         = false;  // run mode on a Solo boot: only bound words act (see nucleo_voice_set_bound_only)
 static volatile bool s_test_mode          = false;  // recognize but don't execute (native "Voce" console)
 
 bool nucleo_voice_is_listening(void) { return s_is_listening; }
@@ -399,6 +409,67 @@ static bool voice_query_offthread(const char *q, anima_result_t *out)
 }
 
 // ---------------------------------------------------------------------------
+// Word -> app bindings. {"word":"app-id"} in bindings.json next to the templates, small by design (a few
+// dozen bytes per word, at most 20 words), read whole on demand and freed at once — nothing stays resident.
+// ---------------------------------------------------------------------------
+#define VOICE_BIND_PATH TPL_PATH "/bindings.json"
+#define VOICE_BIND_MAX  2048
+
+static cJSON *bind_load(void)
+{
+    FILE *f = fopen(VOICE_BIND_PATH, "r");
+    if (!f) return NULL;
+    long n = (fseek(f, 0, SEEK_END) == 0) ? ftell(f) : -1; fseek(f, 0, SEEK_SET);
+    if (n <= 0 || n > VOICE_BIND_MAX) { fclose(f); return NULL; }
+    char *b = (char *)malloc((size_t)n + 1);
+    if (!b) { fclose(f); return NULL; }
+    size_t got = fread(b, 1, (size_t)n, f); fclose(f); b[got] = 0;
+    cJSON *r = cJSON_Parse(b); free(b);
+    if (r && !cJSON_IsObject(r)) { cJSON_Delete(r); r = NULL; }
+    return r;
+}
+
+bool nucleo_voice_binding_get(const char *word, char *app, size_t cap)
+{
+    if (app && cap) app[0] = 0;
+    if (!word || !word[0] || !app || !cap) return false;
+    cJSON *r = bind_load();
+    if (!r) return false;
+    bool ok = false;
+    for (cJSON *it = r->child; it; it = it->next)
+        if (it->string && cJSON_IsString(it) && it->valuestring[0] && !strcasecmp(it->string, word)) {
+            strlcpy(app, it->valuestring, cap); ok = true; break;
+        }
+    cJSON_Delete(r);
+    return ok;
+}
+
+esp_err_t nucleo_voice_binding_set(const char *word, const char *app)
+{
+    if (!word || !word[0]) return ESP_ERR_INVALID_ARG;
+    cJSON *r = bind_load();
+    if (!r) r = cJSON_CreateObject();
+    if (!r) return ESP_ERR_NO_MEM;
+    cJSON_DeleteItemFromObject(r, word);                       // case-insensitive: replaces whatever was bound
+    if (app && app[0]) cJSON_AddStringToObject(r, word, app);
+    char *txt = cJSON_PrintUnformatted(r);
+    cJSON_Delete(r);
+    if (!txt) return ESP_ERR_NO_MEM;
+    mkdir(TPL_PATH, 0775);
+    const char *tmp = TPL_PATH "/bindings.tmp";
+    FILE *f = fopen(tmp, "w");
+    esp_err_t e = ESP_FAIL;
+    if (f) {
+        size_t n = strlen(txt);
+        bool wrote = fwrite(txt, 1, n, f) == n;
+        wrote = (fclose(f) == 0) && wrote;
+        if (wrote) { remove(VOICE_BIND_PATH); e = (rename(tmp, VOICE_BIND_PATH) == 0) ? ESP_OK : ESP_FAIL; }
+    }
+    free(txt);
+    return e;
+}
+
+// ---------------------------------------------------------------------------
 // Semantic Fusion: fuse the recognized words into a sentence, resolve it with
 // ANIMA, then EITHER route to a connected web client OR act locally (launch app /
 // speak). In test mode the result is recorded but NOT executed (no side effects).
@@ -412,7 +483,31 @@ static void semantic_dispatch(const char *tokens[], int ntok)
         if (i) strncat(sentence, " ", sizeof(sentence) - strlen(sentence) - 1);
         strncat(sentence, tokens[i], sizeof(sentence) - strlen(sentence) - 1);
     }
-    ESP_LOGI(TAG, "Semantic fusion: '%s'", sentence);
+    ESP_LOGW(TAG, "Semantic fusion: '%s'", sentence);
+
+    // A trained word bound to an app opens it directly: no ANIMA round trip (and so no 30 KB worker), which is
+    // what makes "say the word, the app opens" work on the tight Solo heap. Test mode only reports it.
+    // The whole sentence first (a word trained with a space in its name), then each recognized word on its own: "open
+    // anima" with only "anima" trained, or a stray word the matcher took for "anima", still opens the app.
+    char bapp[32];
+    const char *bword = NULL;
+    if (nucleo_voice_binding_get(sentence, bapp, sizeof bapp)) bword = sentence;
+    else for (int i = 0; i < ntok && !bword; i++)
+        if (nucleo_voice_binding_get(tokens[i], bapp, sizeof bapp)) bword = tokens[i];
+    if (bword) {
+        bool launched = false;
+        if (!s_test_mode) launched = nucleo_app_launch_id(nucleo_app_native_id(bapp));
+        ESP_LOGW(TAG, "Bound word '%s' (sentence '%s') -> app '%s' (%s)", bword, sentence, bapp,
+                 s_test_mode ? "test mode, not launched" : launched ? "launched" : "app not found");
+        store_result(sentence, ANIMA_ACT_LAUNCH, bapp, true, launched);
+        return;
+    }
+    if (s_bound_only) {   // no TTS and no ANIMA worker here: an unbound sentence does nothing, and says so
+        ESP_LOGW(TAG, "Bound-only: '%s' is not a bound word, ignored", sentence);
+        store_result(sentence, ANIMA_ACT_NONE, "", false, false);
+        return;
+    }
+
 
     if (!nucleo_anima_try_lock()) {
         ESP_LOGW(TAG, "Anima busy, voice command dropped");
@@ -451,12 +546,12 @@ static void semantic_dispatch(const char *tokens[], int ntok)
     // Test mode: record what WOULD happen and stop — no launch, no TTS, no WS routing.
     if (s_test_mode) {
         store_result(sentence, r.action, disp, true, false);
-        ESP_LOGI(TAG, "→ test mode: '%s' intent='%s' (not executed)", sentence, r.intent);
+        ESP_LOGW(TAG, "→ test mode: '%s' intent='%s' (not executed)", sentence, r.intent);
         return;
     }
 
     int ws_clients = nucleo_ws_client_count();
-    ESP_LOGI(TAG, "Intent='%s' action=%d arg='%s' ws_clients=%d",
+    ESP_LOGW(TAG, "Intent='%s' action=%d arg='%s' ws_clients=%d",
              r.intent, r.action, r.arg, ws_clients);
 
     if (ws_clients > 0) {
@@ -476,7 +571,7 @@ static void semantic_dispatch(const char *tokens[], int ntok)
         if (r.action == ANIMA_ACT_LAUNCH) {
             const char *nat = nucleo_app_native_id(r.arg);   // id registro ("media-player") -> nativo ("music")
             launched = nucleo_app_launch_id(nat);
-            ESP_LOGI(TAG, "→ Local launch '%s' (native '%s'): %s", r.arg, nat, launched ? "ok" : "not found");
+            ESP_LOGW(TAG, "→ Local launch '%s' (native '%s'): %s", r.arg, nat, launched ? "ok" : "not found");
             if (!launched) ESP_LOGW(TAG, "App non trovata");
         } else if (r.action == ANIMA_ACT_SYSTEM || r.action == ANIMA_ACT_ANSWER) {
             ESP_LOGI(TAG, "→ Local result: %.*s", 80, r.reply);
@@ -547,11 +642,49 @@ static void semantic_dispatch(const char *tokens[], int ntok)
 // blocks the loop while I2S DMA is live (a mid-PTT burst boundary lands during the
 // user's deliberate pause, so its match reads only drop silence, never speech).
 // ---------------------------------------------------------------------------
+// Forget the open training session (engine task only).
+static void learn_reset(void)
+{
+    free(s_learn_base); s_learn_base = NULL;
+    s_learn_spread = 0; s_learn_done = 0;
+}
+
+// One take of the word being trained: fold it into the running mean, remember how far it was from it, and when the
+// last take is in save the mean with a radius from that spread. True when the word was saved, false when more takes
+// are wanted. One take = the old behaviour (the take itself, the loose initial radius).
+static bool learn_take(const char *word, const vdsp_template obs)
+{
+    if (s_learn_fresh) { free(s_learn_base); s_learn_base = NULL; s_learn_spread = 0; s_learn_fresh = false; }
+    if (s_learn_done > 0 && !s_learn_base) s_learn_done = 0;          // the engine went down mid-session: start over
+    if (s_learn_total <= 1) { write_tpl(word, obs, VDSP_RADIUS_INIT); learn_reset(); return true; }
+    if (!s_learn_base) {
+        s_learn_base = (vdsp_template *)malloc(sizeof(vdsp_template));
+        if (!s_learn_base) { write_tpl(word, obs, VDSP_RADIUS_INIT); learn_reset(); return true; }   // no room: this take alone
+    }
+    if (s_learn_done == 0) {
+        memcpy(*s_learn_base, obs, sizeof(vdsp_template));
+        s_learn_spread = 0;
+    } else {
+        int32_t dist = vdsp_dtw(*s_learn_base, obs);
+        if (dist > s_learn_spread) s_learn_spread = dist;
+        vdsp_mean_update(*s_learn_base, obs, s_learn_done);
+    }
+    s_learn_done++;
+    if (s_learn_done < s_learn_total) return false;
+    const int32_t radius = vdsp_learn_radius(s_learn_spread, s_learn_total);
+    write_tpl(word, *s_learn_base, radius);
+    ESP_LOGW(TAG, "trained '%s' from %d takes (spread=%ld radius=%ld)", word, s_learn_total, (long)s_learn_spread, (long)radius);
+    learn_reset();
+    return true;
+}
+
 static void handle_burst(const vdsp_template obs, const char *tokens[], int *ntok, bool final)
 {
     // Atomic consume of the learn arm (word+mode+deadline travel together — the armer writes them
     // from another task/core, see arm_learning_mode). SD write + publish stay OUTSIDE the critical.
     char lw[sizeof(s_learning_word)]; bool learning;
+    // One take per hold: a second burst of the same hold (a cough after the word) is not another take.
+    if (s_learning_mode && s_learn_done > 0 && s_learn_take_gen == s_ptt_gen) return;
     portENTER_CRITICAL(&s_intro_mux);
     learning = s_learning_mode;
     if (learning) {
@@ -560,17 +693,26 @@ static void handle_burst(const vdsp_template obs, const char *tokens[], int *nto
     }
     portEXIT_CRITICAL(&s_intro_mux);
     if (learning) {
-        write_tpl(lw, obs, VDSP_RADIUS_INIT);
-        nucleo_event_publish("voice/learned", "{\"status\":\"ok\"}");
-        s_learn_result = NUCLEO_VOICE_LEARN_OK;   // native trainer polls this to advance its UI
-        voice_hold_set(VH_LEARN, false);          // one-shot: drop the transient hold
+        s_learn_take_gen = s_ptt_gen;
+        if (learn_take(lw, obs)) {
+            nucleo_event_publish("voice/learned", "{\"status\":\"ok\"}");
+            s_learn_result = NUCLEO_VOICE_LEARN_OK;   // native trainer polls this to advance its UI
+            voice_hold_set(VH_LEARN, false);          // one-shot: drop the transient hold
+        } else {                                      // more takes wanted: stay armed for the next hold
+            portENTER_CRITICAL(&s_intro_mux);
+            s_learning_mode = true;
+            s_learn_deadline_us = esp_timer_get_time() + VOICE_LEARN_TTL_US;
+            portEXIT_CRITICAL(&s_intro_mux);
+            nucleo_event_publish("voice/learned", "{\"status\":\"part\"}");
+            s_learn_result = NUCLEO_VOICE_LEARN_PART;
+        }
         return;
     }
 
     int32_t second = INT32_MAX;
     bool found = false;
     int32_t best = tpl_match_sd(obs, &second, &found);
-    if (!found) return;
+    if (!found) { ESP_LOGW(TAG, "burst: no template found on the card"); return; }
 
     bool ceil_ok   = best <= VOICE_ABS_CEILING;
     bool radius_ok = best <= s_win_radius;
@@ -578,7 +720,7 @@ static void handle_burst(const vdsp_template obs, const char *tokens[], int *nto
                      ((int64_t)best * VOICE_MARGIN_NUM <= (int64_t)second * VOICE_MARGIN_DEN);
 
     if (!ceil_ok || !(radius_ok || margin_ok)) {
-        ESP_LOGD(TAG, "no match (best=%ld second=%ld radius=%ld)",
+        ESP_LOGW(TAG, "no match (best=%ld second=%ld radius=%ld)",
                  (long)best, (long)second, (long)s_win_radius);
         return;
     }
@@ -587,7 +729,7 @@ static void handle_burst(const vdsp_template obs, const char *tokens[], int *nto
         tokens[*ntok] = s_tokbuf[*ntok];
         (*ntok)++;
         live_append(s_win_label);
-        ESP_LOGI(TAG, "match '%s' best=%ld second=%ld radius=%ld",
+        ESP_LOGW(TAG, "match '%s' best=%ld second=%ld radius=%ld",
                  s_win_label, (long)best, (long)second, (long)s_win_radius);
     }
     // Telemetry for on-device threshold/health inspection (web + /api/logs).
@@ -627,6 +769,7 @@ static void voice_free_all(void)
     if (s_scan) { free(s_scan);          s_scan = NULL; }
     if (s_win)  { free(s_win);           s_win  = NULL; }
     if (s_ctx)  { vdsp_ctx_free(s_ctx);  s_ctx  = NULL; }
+    learn_reset();                         // a half-trained word does not outlive the engine
 }
 
 // Lazy-allocate the per-session buffers + cache. Returns false on OOM.
@@ -639,6 +782,19 @@ static bool voice_ensure_ready(void)
     if (!s_win)  { s_win  = (vdsp_template *)malloc(sizeof(vdsp_template));   if (!s_win)  { ESP_LOGE(TAG, "OOM win");  return false; } }
     tpls_quarantine_once();
     return true;
+}
+
+// Can a push-to-talk session start on THIS heap? The same bars the engine task enforces on a PTT press: the
+// arbiter idle, a contiguous block for the accumulator, enough total for the buffers. Asked by the UI loop BEFORE
+// it commits to a voice session, when the engine task may not exist yet: its own 16 KB stack is carved out of the
+// heap first, so the bars are raised by that much (they are the plain bars once the engine is up). False in the
+// full OS (measured: 15 KB largest block, 45 KB free); true in a Solo boot.
+bool nucleo_voice_ptt_possible(void)
+{
+    const size_t up = (s_task && s_task != VOICE_TASK_PENDING) ? 0 : VOICE_TASK_STACK;
+    return !nucleo_arb_busy() &&
+           heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) >= VOICE_PTT_MIN_BLOCK + up &&
+           heap_caps_get_free_size(MALLOC_CAP_INTERNAL) >= VOICE_PTT_MIN_FREE + up;
 }
 
 // ---------------------------------------------------------------------------
@@ -654,6 +810,7 @@ static void voice_task(void *arg)
     i2s_chan_handle_t rx         = NULL;
     bool              ptt_active = false;
     bool              have_burst = false;
+    int               rms_max    = 0;     // loudest chunk of this PTT: tells a deaf mic from a rejected word
     int               silence_ms = 0;
     int               noise_floor = VAD_NOISE_INIT;   // adaptive VAD, reset per PTT
     const char       *tokens[16];
@@ -721,9 +878,7 @@ static void voice_task(void *arg)
             // heap bars when the RAM was free — letting PTT grab ~24 KB contiguous + ~38 KB total
             // mid-handshake starves it past its own gate. No chime = the "not ready" cue (the
             // chime is the start-talking signal); the user just presses again in a moment.
-            if (nucleo_arb_busy() ||
-                heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) < VOICE_PTT_MIN_BLOCK ||
-                heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < VOICE_PTT_MIN_FREE) {
+            if (!nucleo_voice_ptt_possible()) {
                 ESP_LOGW(TAG, "PTT refused: arbiter/heap busy (block %u, free %u)",
                          (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
                          (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
@@ -773,7 +928,9 @@ static void voice_task(void *arg)
                 s_live_sentence[0] = '\0';
                 portEXIT_CRITICAL(&s_live_mux);
                 nucleo_event_publish("voice/state", "{\"listening\":true}");
-                ESP_LOGI(TAG, "PTT start (noise_floor=%d)", noise_floor);
+                rms_max = 0;
+                s_ptt_gen++;
+                ESP_LOGW(TAG, "PTT start (noise_floor=%d)", noise_floor);
             } else {
                 ESP_LOGE(TAG, "mic open failed");
                 voice_hold_set(VH_PTT, false);   // don't keep the engine pinned on a failed open
@@ -806,7 +963,10 @@ static void voice_task(void *arg)
 
             bool was_learning;
             portENTER_CRITICAL(&s_intro_mux);
-            was_learning = s_learning_mode;
+            // A hold that just gave a take of a multi-take word leaves the engine armed for the next one: that
+            // is not "too short".
+            const bool took_now = s_learn_done > 0 && s_learn_take_gen == s_ptt_gen;
+            was_learning = s_learning_mode && !took_now;
             if (was_learning) { s_learning_mode = false; s_learn_deadline_us = 0; }
             portEXIT_CRITICAL(&s_intro_mux);
             if (was_learning) {
@@ -828,7 +988,7 @@ static void voice_task(void *arg)
             // Guard: if GO was pressed AGAIN while we were recognizing (semantic_dispatch can be
             // slow), keep the hold so the engine survives and serves the new press immediately.
             if (!s_ptt_on) voice_hold_set(VH_PTT, false);
-            ESP_LOGI(TAG, "PTT end, tokens=%d", ntokens);
+            ESP_LOGW(TAG, "PTT end, tokens=%d max_rms=%d", ntokens, rms_max);
             continue;
         }
 
@@ -843,8 +1003,10 @@ static void voice_task(void *arg)
             int thr = noise_floor * VAD_MULT;
             if (thr < VAD_RMS_MIN) thr = VAD_RMS_MIN;
             if (thr > VAD_RMS_MAX) thr = VAD_RMS_MAX;
+            if (rms > rms_max) rms_max = rms;
             if (rms >= thr) {
                 silence_ms = 0;
+                if (!have_burst) ESP_LOGW(TAG, "burst start (rms=%d thr=%d)", rms, thr);
                 vdsp_acc_push(s_acc, s_pcm, n);
                 have_burst = true;
             } else {
@@ -888,7 +1050,7 @@ static void voice_recompute(void)
     if (need_create) {
         // Pinned to core 1 (real-time audio convention; nucleo_audio's player is there
         // too) so I2S capture + MFCC + DTW stay off core 0's Wi-Fi/lwIP/httpd.
-        if (xTaskCreatePinnedToCore(voice_task, "voice_task", 16384, NULL, 4, NULL, 1) != pdPASS) {
+        if (xTaskCreatePinnedToCore(voice_task, "voice_task", VOICE_TASK_STACK, NULL, 4, NULL, 1) != pdPASS) {
             portENTER_CRITICAL(&s_life_mux); s_task = NULL; portEXIT_CRITICAL(&s_life_mux);
             ESP_LOGE(TAG, "voice task create failed");
         } else {
@@ -1014,6 +1176,7 @@ bool nucleo_voice_last_result(nucleo_voice_result_t *out)
 }
 
 void nucleo_voice_set_test_mode(bool on) { s_test_mode = on; }
+void nucleo_voice_set_bound_only(bool on) { s_bound_only = on; }
 bool nucleo_voice_test_mode(void)        { return s_test_mode; }
 
 // Manual on/off pin (Voice app STATUS tab). Sticky until explicitly cleared.
@@ -1043,9 +1206,12 @@ void nucleo_voice_suspend(bool suspend)
     voice_recompute();
 }
 
-esp_err_t nucleo_voice_arm_learning_mode(const char *word)
+// takes < 0 keeps the session in progress (a re-arm after a take that captured nothing); otherwise it opens a new
+// session of `takes` takes (clamped to 1..VOICE_LEARN_MAX_TAKES) and the engine drops any old running mean.
+static esp_err_t arm_learning(const char *word, int takes)
 {
     if (!word || !word[0]) return ESP_ERR_INVALID_ARG;
+    if (takes > VOICE_LEARN_MAX_TAKES) takes = VOICE_LEARN_MAX_TAKES;
     // Two armers exist (httpd voice_learn_post + native trainer) and the voice task consumes on
     // core 1: word+mode+deadline must travel as one unit or the consumer can read a half-written
     // label (corrupt .tpl) / a torn 64-bit deadline. Short critical section, log outside.
@@ -1054,8 +1220,21 @@ esp_err_t nucleo_voice_arm_learning_mode(const char *word)
     s_learning_word[sizeof(s_learning_word) - 1] = '\0';
     s_learning_mode = true;
     s_learn_deadline_us = esp_timer_get_time() + VOICE_LEARN_TTL_US;
+    if (takes >= 0) {
+        s_learn_total = takes < 1 ? 1 : takes;
+        s_learn_done = 0;
+        s_learn_fresh = true;
+    }
     portEXIT_CRITICAL(&s_intro_mux);
     voice_hold_set(VH_LEARN, true);   // ensure the engine is up to capture the next PTT
-    ESP_LOGI(TAG, "Learning mode armed for word: '%s'", word);
+    ESP_LOGI(TAG, "Learning mode armed for word: '%s' (%d take%s)", word, (int)s_learn_total, s_learn_total == 1 ? "" : "s");
     return ESP_OK;
+}
+esp_err_t nucleo_voice_arm_learning_mode(const char *word)             { return arm_learning(word, 1); }
+esp_err_t nucleo_voice_arm_learning_takes(const char *word, int takes) { return arm_learning(word, takes); }
+esp_err_t nucleo_voice_rearm_learning(const char *word)                { return arm_learning(word, -1); }
+void nucleo_voice_learn_progress(int *done, int *total)
+{
+    if (done)  *done  = s_learn_done;
+    if (total) *total = s_learn_total;
 }

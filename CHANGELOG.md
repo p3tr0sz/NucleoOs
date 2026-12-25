@@ -6,7 +6,100 @@ All notable user-facing changes to NucleoOS. Format loosely follows
 
 ## [Unreleased]
 
+## [0.8.13] — 2026-12-22
+
+### Fixed
+- **The Store notices that the device was updated**: after the SD content update, the browser tab left open kept saying
+  "It cannot be installed from here", even after a reload, until it was closed. Every load of the desktop now asks the
+  device again, and when the SD content changes under an open page the desktop offers to reload.
+- **Updates shows the SD card content**: the version on the card, the one the firmware wants and a button to
+  Settings ▸ Updates. A firmware update alone leaves the old Store on the card: the Store says so too.
+- **A Store app that loses a file while it opens recovers by itself**: its window reloads once, as the system's apps do.
+
+## [0.8.12] — 2026-12-22
+
+### Fixed
+- **Scoreboard installed from the Store shows up on the desktop**: its files were also in the system content, never
+  registered, and hid the copy installed from the Store. They are gone from the card content, and on cards that still
+  have them the installed app wins.
+- **The Store tells apart the apps the device already has**: Metronome says "Already on the device" and opens,
+  instead of offering a second copy that would never be used.
+
+## [0.8.11] — 2026-12-21
+
+### Fixed
+- **Store web apps install from the browser again**: the Store in the desktop said "This device does not install
+  store apps yet: it needs an update" even with everything up to date. Now it verifies the app and writes it to
+  `/data/store-apps` on the card, and the device serves it and shows it on the desktop. On older firmware the Store
+  says what to do: update the firmware, or install the app from the Store on the device (Web app tab).
+
+### Security
+- **A web app installed from the device's own Store always opens sandboxed**: it used to open with the desktop's
+  origin, like a system app. Apps the OS did not ship never get the shell's session or its `/api`.
+
+## [0.8.10] — 2026-12-20
+
+### Fixed
+- **The Voice app's word list scrolls with the arrow keys again** (issue #20): it stayed on the first word, so
+  only one word could be bound to an app. Arrows, touch and 1-9 move the selection; d, u and r stay commands.
+
+## [0.8.9] — 2026-12-17
+
 ### Added
+- **Writer, a word processor, in the Store** (web channel): it opens and saves Word documents (.docx), opens ODT,
+  RTF, Markdown, text, HTML and CSV, with tables, pictures, spell checking, zoom and an ANIMA menu. Originally
+  "Nwriter" by davslinker.
+- **Store web apps can use the NucleoOS clipboard and File Commander**: a web app can paste text, a picture or
+  files from the clipboard history, and take files dragged in from File Commander. The OS shows the history and
+  hands over only what you pick or drop; the app never sees a path.
+- **Longer ANIMA answers in web apps**: up to about four times longer than before.
+
+### Fixed
+- **A word bound in the Voice app opens its app properly** (issue #20): it used to start the app inside the voice
+  boot, where Weather crashed back to the launcher; now the device restarts into the full OS and opens it there.
+- **The external display report says why a settings file was not used** (invalid JSON at line N, missing, empty,
+  no display section) and when the force file turned the panel on.
+
+## [0.8.8] — 2026-11-23
+
+### Added
+- **XiaoZhi, a voice assistant, in the Store** (native channel, needs this firmware): hold GO, speak, release, and the
+  answer is spoken back with its text on screen. It speaks the open XiaoZhi protocol: the public xiaozhi.me service
+  (bind the device with the 6-digit code it shows) or a server of your own, such as xiaozhi-esp32-server on a PC
+  (press `s` and type its `ws://` address). `r` replays the last answer, `;` `.` scroll the conversation; with the
+  external panel the panel shows the conversation and the Cardputer the microphone. Your voice goes only to the
+  server you chose.
+- **Native app ABI level 10: the microphone and TLS for store apps.** `nucleo_mic_*` gives a store app live 16 kHz
+  audio through the system's single microphone owner, only with the new "mic" permission, which the Store shows
+  before installing; `nucleo_tcp_connect_tls` opens a connection whose certificate is always verified. A voice app
+  gets its Solo boot with a 20 KB task.
+- **One Voice app to teach, bind and test words**, in its own Solo boot where the recognizer has room. Each word is
+  learned from three takes and their average, so it is recognised more reliably, and a word can open an app.
+- **Hold GO in the launcher to talk**: the device restarts into the Voice app already listening (the full OS has
+  no room for the recognizer, so GO used to do nothing).
+- **Touch sliders**: brightness and volume in the Control Center, and the alarm's level, follow the finger on the
+  external panel; a drag that starts on a slider is the slider's, never an arrow or Back.
+
+### Changed
+- **The screensaver clock no longer flickers** without the off-screen canvas: it paints the screen once, then only
+  the parts that change.
+- **The IR transmitter starts when it is first needed**, so the web IR remote works after a Web Client Solo boot
+  too, and the native IR app follows favourites saved from the browser while it is open.
+- **NucleoConnect is one 1.1 MB program** that runs on any Windows 10 (1903 or later) or 11, with nothing to install.
+
+### Fixed
+- **`;` `.` `,` `/` type in text fields**: an SSH host such as 192.168.1.5, a file name or a password can now
+  contain them (they were read as arrows, and a comma closed the app). With Fn or Ctrl they are still arrows.
+- **ANIMA works with more OpenAI-compatible services**: a custom teacher gets no temperature unless
+  `teacher.json` pins one, since some services accept only their own.
+
+## [0.8.7] — 2026-11-09
+
+### Added
+- **Your files from a computer: `nucleo`**, a command line for Windows, macOS and Linux (`npm install -g @nucleoos/cli`):
+  pair once with the PIN, then list, copy both ways (folders, downloads that resume), sync a folder, move, delete to the
+  Recycle Bin and restore, search, watch changes live, with `--json` for scripts. `nucleo mcp` lets an AI assistant work
+  on the device's files inside limits you set. Help has a page about it, "From a computer".
 - **A Cyberdeck theme** for the native UI: cyan and magenta on blue-black, exact on the 8-bit screens too. The
   launcher wears HUD accents on its top bar in every theme, and target corners on the focused tile of the panel.
 - **The screensaver clock as a cyberdeck HUD**: 7-segment digits with their unlit segments, a seconds rail, the date,
@@ -59,6 +152,9 @@ All notable user-facing changes to NucleoOS. Format loosely follows
   content); a card without it keeps the photos it already made, else shows the emulator's icon.
 
 ### Fixed
+- **The Recycle Bin works on this device**: the firmware protects `/system`, where the web OS kept the bin, so
+  deleting a file in File Commander or on the desktop was refused and left a hidden file behind. Deleted files now go
+  to `/system/config/.trash`, and the ones already in the bin stay restorable.
 - Games gallery: a store console's photo or mark made without transparency no longer shows as a dark square on the
   selected row or the background (its corner colour is taken as transparent).
 - **ANIMA answers with the model you chose.** With a key and the network up, the model answers every question that
